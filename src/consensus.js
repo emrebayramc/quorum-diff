@@ -8,7 +8,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { git } from './git.js';
+import { git, gitTry } from './git.js';
 
 const enough = (k, n, threshold) => (threshold === 'unanimous' ? k === n : k * 2 > n);
 
@@ -108,7 +108,18 @@ export function writeConsensusBranch(cwd, model, branch, { threshold = 'majority
     const tree = git(['write-tree'], { cwd, env });
     const names = model.attempts.map((a) => a.name).join(', ');
     const msg = `quorum-diff: changes agreed by ${threshold === 'unanimous' ? 'all' : 'most'} of ${names}\n\nBuilt from the regions where the attempts made the same change.\nContested and one-off changes are left out.`;
-    const commit = git(['commit-tree', tree, '-p', model.base.commit, '-m', msg], { cwd });
+    // On a machine with no git identity (a CI runner, a fresh container)
+    // commit-tree would refuse to run. The commit is ours, so sign it as us.
+    const me = { name: 'quorum-diff', email: 'quorum-diff@localhost' };
+    const ident = gitTry(['var', 'GIT_COMMITTER_IDENT'], { cwd })
+      ? {}
+      : {
+          GIT_AUTHOR_NAME: me.name,
+          GIT_AUTHOR_EMAIL: me.email,
+          GIT_COMMITTER_NAME: me.name,
+          GIT_COMMITTER_EMAIL: me.email,
+        };
+    const commit = git(['commit-tree', tree, '-p', model.base.commit, '-m', msg], { cwd, env: ident });
     git(['branch', ...(force ? ['--force'] : []), branch, commit], { cwd });
     return { commit, files: changed };
   } finally {
