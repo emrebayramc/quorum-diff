@@ -231,8 +231,9 @@ test('renames, deletions and binary files', async (t) => {
   const { code, out } = await run(dir, 'x', 'y', 'z', '--format', 'json');
   assert.equal(code, 0);
   const byPath = Object.fromEntries(JSON.parse(out).files.map((f) => [f.path, f]));
-  assert.deepEqual(byPath['a.txt'].regions.map((r) => r.kind), ['unanimous']);
-  assert.deepEqual(byPath['a.txt'].notes, [{ attempt: 'A', text: 'renamed to moved.txt' }]);
+  assert.deepEqual(byPath['a.txt'].regions.map((r) => [r.kind, r.aspect]), [['unanimous', undefined], ['solo', 'name']]);
+  assert.deepEqual(byPath['a.txt'].regions[1].variants, [{ attempts: ['A'], lines: ['moved.txt'] }]);
+  assert.deepEqual(byPath['a.txt'].regions[1].base, ['a.txt']);
   assert.equal(byPath['moved.txt'], undefined);
   assert.deepEqual(byPath['logo.bin'].regions.map((r) => [r.kind, r.opaque]), [['majority', true]]);
   assert.deepEqual(byPath['gone.txt'].regions.map((r) => r.kind), ['majority']);
@@ -312,4 +313,166 @@ test('usage errors exit with 2 and a message', async (t) => {
   const outside = await run(root, 'x', 'main');
   assert.equal(outside.code, 2);
   assert.match(outside.err, /not inside a git repository/);
+});
+
+test('the final newline and the file mode follow the majority into the consensus', async (t) => {
+  const { dir } = repo(t);
+  write(dir, 'tool.sh', 'echo hi'); // no newline at the end
+  sh(dir, 'add', '-A');
+  sh(dir, 'commit', '-q', '-m', 'tool');
+  const attempt = (name, { text, exec, a }) => {
+    sh(dir, 'checkout', '-q', '-b', name, 'main');
+    fs.writeFileSync(path.join(dir, 'tool.sh'), text);
+    if (exec) fs.chmodSync(path.join(dir, 'tool.sh'), 0o755);
+    if (a) fs.writeFileSync(path.join(dir, 'a.txt'), a);
+    sh(dir, 'add', '-A');
+    sh(dir, 'commit', '-q', '--allow-empty', '-m', name);
+    sh(dir, 'checkout', '-q', 'main');
+  };
+  // Two attempts add the newline and make it executable; two drop a.txt's final newline.
+  attempt('x', { text: 'echo hi\n', exec: true, a: BASE.join('\n') });
+  attempt('y', { text: 'echo hi\n', exec: true, a: BASE.join('\n') });
+  attempt('z', { text: 'echo hi' });
+
+  const res = await run(dir, 'x', 'y', 'z', '--consensus-branch', 'agreed', '--format', 'json');
+  assert.equal(res.code, 0, res.err);
+  const files = Object.fromEntries(JSON.parse(res.out).files.map((f) => [f.path, f]));
+  assert.deepEqual(files['tool.sh'].regions.map((r) => [r.kind, r.aspect, r.base[0], r.variants[0].lines[0]]), [
+    ['majority', 'mode', 'mode 100644 (regular file)', 'mode 100755 (executable)'],
+    ['majority', 'eol', 'no newline at end of file', 'newline at end of file'],
+  ]);
+  assert.deepEqual(files['a.txt'].regions.map((r) => [r.kind, r.aspect]), [['majority', 'eol']]);
+  const text = await run(dir, 'x', 'y', 'z');
+  assert.match(text.out, /3 changed regions: 3 majority/);
+  assert.match(text.out, /tool\.sh \(file mode\)/);
+  assert.equal(sh(dir, 'rev-parse', 'agreed^{tree}'), sh(dir, 'rev-parse', 'x^{tree}'));
+
+  // Unanimous threshold: nothing changes, and the missing newline is not invented.
+  assert.equal((await run(dir, 'x', 'y', 'z', '--consensus-branch', 'strict', '--threshold', 'unanimous')).code, 0);
+  assert.equal(sh(dir, 'rev-parse', 'strict^{tree}'), sh(dir, 'rev-parse', 'main^{tree}'));
+});
+
+test('works from a subfolder, renames included', async (t) => {
+  const { dir } = repo(t);
+  write(dir, 'src/deep/old.txt', BASE);
+  sh(dir, 'add', '-A');
+  sh(dir, 'commit', '-q', '-m', 'more');
+  const moved = (name, extra) => {
+    sh(dir, 'checkout', '-q', '-b', name, 'main');
+    sh(dir, 'mv', 'src/deep/old.txt', 'src/deep/new.txt');
+    write(dir, 'src/deep/new.txt', [...BASE, extra]);
+    sh(dir, 'add', '-A');
+    sh(dir, 'commit', '-q', '-m', name);
+    sh(dir, 'checkout', '-q', 'main');
+  };
+  moved('x', 'eight');
+  moved('y', 'eight');
+  branch(dir, 'z', { 'src/deep/old.txt': ['zero', ...BASE] });
+
+  const sub = path.join(dir, 'src', 'deep');
+  const res = await run(sub, 'x', 'y', 'z', '--consensus-branch', 'agreed', '--run', 'test -f a.txt', '--html', 'r.html');
+  assert.equal(res.code, 0, res.err);
+  assert.equal(sh(dir, 'rev-parse', 'agreed^{tree}'), sh(dir, 'rev-parse', 'x^{tree}'));
+  assert.match(res.out, /pass/);
+  assert.ok(fs.existsSync(path.join(sub, 'r.html')), '--html is relative to where the command ran');
+});
+
+test('review findings: attempts at one commit, different renames, folders, encodings, no-ops', async (t) => {
+  const { dir } = repo(t);
+  fs.writeFileSync(path.join(dir, 'latin.txt'), Buffer.from('caf\xe9\nna\xefve\nline3\n', 'latin1'));
+  write(dir, 'pkg/inner.txt', ['inner']);
+  write(dir, 'compose.yml', ['services:', '  web:', '    image: web', '    ports: [80]', '', '  cache:', '    image: redis', '', '  queue:', '    image: mq', '', '  db:', '    image: pg']);
+  sh(dir, 'add', '-A');
+  sh(dir, 'commit', '-q', '-m', 'more');
+
+  // Branches that sit on one commit are separate attempts: 2 of 5 is not a majority.
+  branch(dir, 'n/a', { 'a.txt': edit({ two: 'TWO' }) });
+  branch(dir, 'n/b', { 'a.txt': edit({ two: 'TWO' }) });
+  for (const name of ['n/c', 'n/d', 'n/e']) sh(dir, 'branch', name, 'main');
+  const five = JSON.parse((await run(dir, 'n/*', '--format', 'json')).out);
+  assert.equal(five.attempts.length, 5);
+  assert.deepEqual(five.files[0].regions.map((r) => r.kind), ['minority']);
+  // …and an attempt that did nothing is never the suggestion.
+  const noop = await run(dir, 'n/a', 'n/c');
+  assert.match(noop.out, /Suggested starting point: A a — the only attempt that changed anything/);
+
+  // Three different names for one file is a disagreement, not "nothing changed".
+  for (const name of ['p', 'q', 'r']) {
+    sh(dir, 'checkout', '-q', '-b', `mv/${name}`, 'main');
+    sh(dir, 'mv', 'gone.txt', `${name}.txt`);
+    sh(dir, 'commit', '-q', '-m', name);
+    sh(dir, 'checkout', '-q', 'main');
+  }
+  const mv = await run(dir, 'mv/*', '--exit-code');
+  assert.equal(mv.code, 1);
+  assert.match(mv.out, /1 changed region: 1 contested/);
+  assert.match(mv.out, /gone\.txt \(file name\)/);
+
+  // A folder replaced by a file, a legacy-encoded file, and one line added to two different blocks.
+  const yml = (at) => {
+    const lines = ['services:', '  web:', '    image: web', '    ports: [80]', '', '  cache:', '    image: redis', '', '  queue:', '    image: mq', '', '  db:', '    image: pg'];
+    lines.splice(at, 0, '    restart: always');
+    return lines;
+  };
+  const latin = (third) => Buffer.from(`caf\xe9\nna\xefve\n${third}\n`, 'latin1');
+  branch(dir, 'f/x', { 'pkg/inner.txt': null });
+  branch(dir, 'f/y', { 'pkg/inner.txt': null });
+  for (const [name, at, third] of [['f/x', 4, 'LINE3'], ['f/y', 13, 'LINE3']]) {
+    sh(dir, 'checkout', '-q', name);
+    write(dir, 'pkg', ['now a file']);
+    write(dir, 'compose.yml', yml(at));
+    fs.writeFileSync(path.join(dir, 'latin.txt'), latin(third));
+    sh(dir, 'add', '-A');
+    sh(dir, 'commit', '-q', '-m', 'more');
+    sh(dir, 'checkout', '-q', 'main');
+  }
+  const res = await run(dir, 'f/x', 'f/y', '--consensus-branch', 'agreed', '--format', 'json');
+  assert.equal(res.code, 0, res.err);
+  const files = Object.fromEntries(JSON.parse(res.out).files.map((f) => [f.path, f]));
+  assert.deepEqual(files['compose.yml'].regions.map((r) => r.kind), ['solo', 'solo'], 'far apart is not the same change');
+  assert.equal(sh(dir, 'show', 'agreed:pkg'), 'now a file');
+  assert.ok(execFileSync('git', ['show', 'agreed:latin.txt'], { cwd: dir }).equals(latin('LINE3')), 'bytes are kept as they were');
+  assert.equal(sh(dir, 'show', 'agreed:compose.yml'), sh(dir, 'show', 'main:compose.yml'));
+
+  // A changed byte in a legacy encoding is a change.
+  sh(dir, 'checkout', '-q', '-b', 'enc', 'main');
+  fs.writeFileSync(path.join(dir, 'latin.txt'), Buffer.from('caf\xe8\nna\xefve\nline3\n', 'latin1'));
+  sh(dir, 'commit', '-q', '-am', 'enc');
+  sh(dir, 'checkout', '-q', 'main');
+  const enc = JSON.parse((await run(dir, 'enc', 'n/c', '--format', 'json')).out);
+  assert.deepEqual(enc.files.map((f) => [f.path, f.regions.map((r) => r.kind)]), [['latin.txt', ['solo']]]);
+});
+
+test('--strict tells a deleted line from one replaced by a blank line', async (t) => {
+  const { dir } = repo(t);
+  branch(dir, 'x', { 'a.txt': BASE.filter((l) => l !== 'two') });
+  branch(dir, 'y', { 'a.txt': BASE.map((l) => (l === 'two' ? '' : l)) });
+  const kindsOf = async (...flags) => JSON.parse((await run(dir, 'x', 'y', '--format', 'json', ...flags)).out).files[0].regions.map((r) => r.kind);
+  assert.deepEqual(await kindsOf('--strict'), ['contested']);
+  assert.deepEqual(await kindsOf(), ['unanimous']);
+});
+
+test('a branch with a dirty checkout is checked as committed, and long timeouts work', async (t) => {
+  const { dir, root } = repo(t);
+  const wt = path.join(root, 'wt');
+  sh(dir, 'worktree', 'add', '-q', '-b', 'x', wt);
+  write(wt, 'a.txt', edit({ two: 'COMMITTED' }));
+  sh(wt, 'commit', '-q', '-am', 'x');
+  write(wt, 'a.txt', edit({ two: 'UNCOMMITTED' }));
+  branch(dir, 'y', { 'a.txt': edit({ two: 'OTHER' }) });
+  const res = await run(dir, 'x', 'y', '--run', 'grep -q COMMITTED a.txt && ! grep -q UNCOMMITTED a.txt', '--timeout', '3000000', '--stat');
+  assert.match(res.err, /A x: pass .*temporary checkout/);
+  assert.match(res.err, /B y: fail/);
+  assert.equal(fs.readFileSync(path.join(wt, 'a.txt'), 'utf8').includes('UNCOMMITTED'), true);
+  assert.equal(sh(dir, 'worktree', 'list').split('\n').length, 2, 'the temporary checkout is gone');
+});
+
+test('--timeout stops a check together with the processes it started', async (t) => {
+  const { dir } = repo(t);
+  branch(dir, 'x', { 'a.txt': edit({ two: 'X' }) });
+  branch(dir, 'y', { 'a.txt': edit({ two: 'Y' }) });
+  const started = Date.now();
+  const res = await run(dir, 'x', 'y', '--run', 'sleep 20; echo done', '--timeout', '1', '--parallel', '--stat');
+  assert.ok(Date.now() - started < 10_000, 'did not wait for the sleep');
+  assert.match(res.err, /A x: timed out after 1\.\ds/);
 });

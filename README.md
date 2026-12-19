@@ -90,6 +90,10 @@ In about twenty lines you learn that the three attempts built the same thing, th
 
 Reproduce it with `npm run demo`, which builds that repository in a temp folder.
 
+`--html report.html` writes the same comparison as a single self-contained page, with the versions side by side and the files that need a decision first:
+
+![The HTML report: one card per attempt, the agreement matrix, the files table, and the contested region with three versions side by side](docs/report.png)
+
 ## Install
 
 Requires Node 18.3+ and git. There is nothing to build.
@@ -111,6 +115,8 @@ It is not published to the npm registry yet.
 ```
 quorum-diff [options] <attempt> <attempt> [<attempt>...] [-- <path>...]
 quorum-diff --worktrees [options]
+quorum-diff fanout --agents <list> [options] <task>
+quorum-diff clean [--prefix <p>] [--yes]
 ```
 
 An attempt is any of:
@@ -142,24 +148,60 @@ The base defaults to the fork point the attempts share (`git merge-base --octopu
 | `--force` | let `--consensus-branch` replace an existing branch |
 | `--exit-code` | exit 1 when any region is contested |
 
-## Recipes
-
-**Fan out, then compare.** Adapt the agent commands to the tools you use.
+### fanout: run the agents too
 
 ```bash
-TASK="Add retries with backoff to fetchJson. Run the tests."
-for agent in claude codex gemini; do
-  git worktree add -b "attempt/$agent" "../attempts/$agent"
-done
-(cd ../attempts/claude && claude -p "$TASK" --permission-mode acceptEdits) &
-(cd ../attempts/codex  && codex exec "$TASK") &
-(cd ../attempts/gemini && gemini -p "$TASK") &
-wait
-
-quorum-diff --worktrees --run 'npm test' --html report.html
+quorum-diff fanout --agents claude,codex,agy --run 'npm test' --html report.html \
+  "Add retries with backoff to fetchJson. Run the tests."
 ```
 
-The same agent run three times works just as well: disagreement between runs of one model is a good signal for where the task was underspecified.
+`fanout` creates one worktree and one branch per agent from `HEAD`, starts the agents at the same time on the same task, waits, and prints the comparison. Every option in the table above also works here and applies to that comparison.
+
+| option | |
+|---|---|
+| `--agents <list>` | comma list of agents to run. `claude:3` runs that agent three times |
+| `--agent <name=cmd>` | define an agent, or replace a built-in command (repeatable) |
+| `--task-file <file>` | read the task from a file instead of the argument |
+| `--dir <folder>` | where the worktrees go (default `../<repo>-attempts`) |
+| `--prefix <p>` | branch prefix (default `attempt/`) |
+| `-b, --base <ref>` | start the agents from this commit instead of `HEAD` |
+| `--agent-timeout <min>` | per-agent limit in minutes (default 30). The agent and everything it started are stopped |
+| `--no-compare` | stop after the agents finish |
+
+Three agents have a built-in command:
+
+| name | command |
+|---|---|
+| `claude` | `claude -p "$QUORUM_TASK" --permission-mode acceptEdits` |
+| `codex` | `codex exec --sandbox workspace-write "$QUORUM_TASK"` |
+| `agy` | `agy -p "$QUORUM_TASK" --mode auto --sandbox` |
+
+Anything else that can run without a terminal works through `--agent`. The command runs in the attempt's worktree with the task in `$QUORUM_TASK` and, as a file, in `$QUORUM_TASK_FILE`. The task is never pasted into the command line, so quotes and `$` in it are safe:
+
+```bash
+quorum-diff fanout --agent mine='my-agent --prompt-file "$QUORUM_TASK_FILE"' --agents mine:2,claude "…"
+```
+
+Each agent's output goes to `<dir>/<name>.log`. Agents don't need to commit: the comparison reads the worktrees as they are.
+
+**The agents edit files and run commands on your machine**, with whatever permissions their own command line gives them. The built-in commands allow edits inside the worktree and nothing broader. Read a command before you pass it to `--agent`.
+
+When you are done, `quorum-diff clean` lists the worktrees whose branch starts with the prefix, and `quorum-diff clean --yes` removes them and their branches. Uncommitted work in them is lost, so merge or cherry-pick what you want first.
+
+## Recipes
+
+**Same agent, several runs.** Disagreement between runs of one model is a good signal for where the task was underspecified:
+
+```bash
+quorum-diff fanout --agents claude:3 --run 'npm test' "Add retries with backoff to fetchJson."
+```
+
+**Compare attempts you already have.** Other tools, or you, may have created the branches or worktrees:
+
+```bash
+quorum-diff 'attempt/*' --run 'npm test' --html report.html
+quorum-diff --worktrees
+```
 
 **Let an agent be the judge, with evidence.** The Markdown report is compact and names every disagreement, so a judge doesn't have to read N full diffs:
 
@@ -175,7 +217,7 @@ quorum-diff 'attempt/*' --consensus-branch agreed
 git diff main agreed
 ```
 
-Treat that branch as a starting point. It can be incomplete in exactly the places where the attempts disagreed, so it may not build.
+Treat that branch as a starting point. It can be incomplete in exactly the places where the attempts disagreed, so it may not build. Renames, file modes and a file's final newline follow the same rule as content: they change on the branch when enough attempts changed them the same way.
 
 **Gate a script on disagreement.**
 
@@ -194,7 +236,8 @@ quorum-diff 'attempt/*' --exit-code --only contested || echo "needs a human"
 5. Files that several attempts created with different content have no base to align on, so the lines they all share are used as a stand-in base and the differences are aligned against that.
 6. Two kinds of difference are not treated as disagreement, because a reviewer wouldn't either (`--strict` turns both off):
    - versions that differ only in blank lines are one version;
-   - the same lines inserted at different places in a file (a new entry two lines further down a list, an early return before or after a blank line) are one change. The report says who placed it where. Very short lines such as `}` are never matched this way.
+   - the same lines inserted a few lines apart (a new entry two lines further down a list, an early return before or after a blank line) are one change. The report says who placed it where. This applies only within three lines, and never to very short lines such as `}`: the same line added to two different blocks of a file is two changes.
+7. A file's name, its mode and whether it ends with a newline are compared the same way. Each one that some attempt changed is a region of its own (`path (file name)`, `path (file mode)`, `path (end of file)`), so three attempts that rename a file to three different names show up as contested.
 
 When a version is mostly the same as the most supported one, it is shown as a diff against that version instead of against the base, so the actual disagreement stands out.
 
@@ -207,8 +250,9 @@ When a version is mostly the same as the most supported one, it is shown as a di
 - **Agreement is not correctness.** Agents can share a mistake, and the lone dissenter can be the one that read the spec. The suggestion is a heuristic for where to start reading.
 - Attempts must be branches or worktrees of one repository. Separate clones are not supported.
 - Binary files, symlinks, submodules and files over 1 MB are compared as a whole.
-- A difference only in the final newline of a file is not reported.
-- A check started with `--run` for a branch that is not checked out anywhere runs in a temporary checkout, which has no installed dependencies. Pass worktree folders to run checks in place.
+- Files in a legacy encoding (Latin-1, Windows-1252) are compared and written back byte for byte, and shown as Latin-1.
+- Two branches that point at the same commit are two attempts. The same branch named twice is one.
+- A check started with `--run` for a branch that is not checked out anywhere, or whose checkout has uncommitted edits, runs in a temporary checkout of the commit, which has no installed dependencies. Pass worktree folders to run checks in place, uncommitted work included.
 - Not tested on Windows.
 
 ## Field test
@@ -229,6 +273,8 @@ That run is also why blank-line and placement differences are folded by default.
 npm test        # node --test, no dependencies
 npm run demo    # builds a sample repository and runs quorum-diff on it
 ```
+
+The suite includes a randomized test that builds git repositories with random edits and checks that the analysis rebuilds every attempt's files exactly and that a majority always wins the consensus branch. Run more of it with `QD_FUZZ_ROUNDS=200 QD_FUZZ_SEED=7 node --test test/fuzz.test.js`.
 
 ## License
 

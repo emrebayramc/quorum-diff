@@ -172,12 +172,12 @@ export function renderHtml(model, opts = {}) {
   }
   h.push(`</div>`);
 
+  // Files with something to decide come first; the files table above keeps path order.
   const rank = Object.fromEntries(ORDER.map((k, i) => [k, i]));
-  model.files.forEach((f, fi) => {
+  const urgency = (f) => Math.min(ORDER.length, ...f.regions.map((r) => rank[r.kind]));
+  const byUrgency = model.files.map((f, fi) => ({ f, fi })).sort((p, q) => urgency(p.f) - urgency(q.f) || p.fi - q.fi);
+  byUrgency.forEach(({ f, fi }) => {
     h.push(`<section class="file" id="f${fi}"><header><span class="path mono">${esc(f.path)}</span><span class="sum">${esc(fileSummary(f))}</span></header>`);
-    for (const note of f.notes) {
-      h.push(`<p class="sum" style="margin:0 0 8px">${esc(model.attempts[note.attempt].id)}: ${esc(note.text)}</p>`);
-    }
     const regions = [...f.regions].sort((p, q) => rank[p.kind] - rank[q.kind] || p.start - q.start);
     for (const r of regions) {
       const open = r.kind !== 'unanimous' ? ' open' : '';

@@ -25,9 +25,12 @@ export const ORDER = KINDS;
 export const ids = (model, attempts) => attempts.map((i) => model.attempts[i].id).join(' ');
 export const names = (model, attempts) => attempts.map((i) => model.attempts[i].name).join(', ');
 
+const META_LABEL = { name: 'file name', mode: 'file mode', eol: 'end of file' };
+
 /** "src/a.ts:12-18", "src/a.ts (new file)", … */
 export function where(file, region) {
   if (region.opaque) return `${file.path} (binary or non-text)`;
+  if (region.meta) return `${file.path} (${META_LABEL[region.meta]})`;
   if (file.isNew) {
     if (region.skeleton) return `${file.path} (new file, shared lines)`;
     if (!file.skeleton) return `${file.path} (new file)`;

@@ -43,7 +43,9 @@ export function resolveAttempts(cwd, specs, { worktrees = false } = {}) {
   const out = [];
   const seen = new Set();
   const push = (a) => {
-    const sig = `${a.kind}:${a.kind === 'worktree' ? a.dir : a.commit}`;
+    // Only the same thing named twice is a duplicate. Two branches at one
+    // commit are two attempts that happened to do the same (or nothing).
+    const sig = `${a.kind}:${a.kind === 'worktree' ? a.dir : a.name}`;
     if (seen.has(sig)) return;
     seen.add(sig);
     out.push(a);
@@ -78,7 +80,8 @@ export function resolveAttempts(cwd, specs, { worktrees = false } = {}) {
   };
 
   if (worktrees) {
-    for (const wt of wts) if (!wt.main) fromWorktree(wt.path, wt);
+    // Skip our own throwaway checkouts, should an interrupted --run have left one.
+    for (const wt of wts) if (!wt.main && !/quorum-diff-run-/.test(wt.path)) fromWorktree(wt.path, wt);
   }
 
   for (const spec of specs) {
@@ -147,12 +150,24 @@ export function resolveBase(cwd, attempts, baseSpec) {
   return { commit, label: `fork point ${commit.slice(0, 7)}` };
 }
 
-function decode(buf, mode) {
+/** @returns {{ lines: string[], eol: boolean } | null} null when the content is not comparable text */
+function decode(buf, mode, encoding = 'utf8') {
   if (!buf || mode === SYMLINK || mode === GITLINK || buf.length > MAX_TEXT_BYTES) return null;
   if (buf.subarray(0, 8000).includes(0)) return null;
-  const lines = buf.toString('utf8').split('\n');
+  const lines = buf.toString(encoding).split('\n');
+  const eol = buf.length === 0 || lines[lines.length - 1] === '';
   if (lines[lines.length - 1] === '') lines.pop();
-  return lines;
+  return { lines, eol };
+}
+
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true });
+function isUtf8(buf) {
+  try {
+    strictUtf8.decode(buf);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -192,14 +207,20 @@ export function collect(cwd, base, attempts, { pathspecs = [], key, strict = fal
 
   const files = [];
   for (const e of [...entries.values()].sort((p, q) => (p.path < q.path ? -1 : 1))) {
+    // A file in a legacy encoding (Latin-1, Windows-1252…) is read byte for
+    // byte, so no version of it is altered and every byte counts in the diff.
+    const bufs = [e.base && blobs.get(e.base.sha), ...e.sides.map((s) => s && s.status !== 'D' && blobs.get(s.sha))];
+    e.encoding = bufs.every((b) => !b || isUtf8(b)) ? 'utf8' : 'latin1';
     if (e.base) {
-      e.base.lines = decode(blobs.get(e.base.sha), e.base.mode);
-      if (!e.base.lines) e.base.opaque = true;
+      const text = decode(blobs.get(e.base.sha), e.base.mode, e.encoding);
+      if (text) Object.assign(e.base, text);
+      else e.base.opaque = true;
     }
     for (const s of e.sides) {
       if (!s || s.status === 'D') continue;
-      s.lines = decode(blobs.get(s.sha), s.mode);
-      if (!s.lines) s.opaque = true;
+      const text = decode(blobs.get(s.sha), s.mode, e.encoding);
+      if (text) Object.assign(s, text);
+      else s.opaque = true;
     }
     const file = analyzeEntry(e, key, { strict });
     file.entry = e; // kept for --consensus-branch; stripped from JSON output

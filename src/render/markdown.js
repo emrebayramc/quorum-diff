@@ -4,6 +4,13 @@ import { pct } from '../score.js';
 import { ORDER, KIND_HINT, ids, names, where, sides, variantView, variantNote, variantTags, fileSummary, checkText } from './common.js';
 
 const esc = (s) => String(s).replace(/\|/g, '\\|');
+/** Inline code that survives backticks in the text (a file can be named `a\`b`). */
+const code = (s) => {
+  const text = String(s);
+  const longest = Math.max(0, ...(text.match(/`+/g) || []).map((m) => m.length));
+  const fence = '`'.repeat(longest + 1);
+  return longest ? `${fence} ${text} ${fence}` : `\`${text}\``;
+};
 
 // A fence longer than any run of backticks inside the block.
 function fence(lines) {
@@ -60,7 +67,7 @@ export function renderMarkdown(model, opts = {}) {
   out.push(`| file | ${model.attempts.map((a) => a.id).join(' | ')} | regions |`);
   out.push(`|---|${model.attempts.map(() => '---').join('|')}|---|`);
   for (const f of model.files) {
-    out.push(`| \`${esc(f.path)}\` | ${f.stats.map((s) => (s ? s.status : '·')).join(' | ')} | ${fileSummary(f)} |`);
+    out.push(`| ${code(esc(f.path))} | ${f.stats.map((s) => (s ? s.status : '·')).join(' | ')} | ${fileSummary(f)} |`);
   }
   out.push('');
 
@@ -79,13 +86,13 @@ export function renderMarkdown(model, opts = {}) {
     if (collapsed) {
       for (const { file, region } of items) {
         const v = region.variants[0];
-        out.push(`- \`${where(file, region)}\` (${v.lines ? `${v.lines.length} lines` : variantNote(v)})`);
+        out.push(`- ${code(where(file, region))} (${v.lines ? `${v.lines.length} lines` : variantNote(v)})`);
       }
       out.push('');
       continue;
     }
     for (const { file, region } of items) {
-      out.push(`### \`${where(file, region)}\``);
+      out.push(`### ${code(where(file, region))}`);
       out.push('');
       out.push(sides(model, region).trim());
       out.push('');

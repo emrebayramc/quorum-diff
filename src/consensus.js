@@ -15,7 +15,7 @@ const enough = (k, n, threshold) => (threshold === 'unanimous' ? k === n : k * 2
 
 /**
  * Decide what the agreed version of one file is.
- * @returns {null | { path: string, remove?: boolean, removeOld?: string, mode?: string, sha?: string, lines?: string[] }}
+ * @returns {null | { path: string, encoding?: string, remove?: boolean, removeOld?: string, mode?: string, sha?: string, lines?: string[], eol?: boolean }}
  */
 export function consensusForFile(file, n, threshold) {
   const { entry } = file;
@@ -55,16 +55,30 @@ export function consensusForFile(file, n, threshold) {
 
   if (!base && !enough(present.length, n, threshold)) return null;
 
+  // The final newline and the file mode follow the same rule as content: they
+  // change when enough attempts changed them the same way.
+  const alive = present.filter((i) => sides[i].status !== 'D');
+  const baseEol = base ? base.eol !== false : true;
+  const flipped = alive.filter((i) => sides[i].eol === !baseEol);
+  const eol = enough(flipped.length, n, threshold) ? !baseEol : baseEol;
+  let mode = base ? base.mode : modeOf(alive);
+  if (base) {
+    const modes = new Map();
+    for (const i of alive) if (sides[i].mode !== base.mode) modes.set(sides[i].mode, (modes.get(sides[i].mode) || 0) + 1);
+    for (const [m, k] of modes) if (enough(k, n, threshold)) mode = m;
+  }
+  const metaChanged = Boolean(base) && (eol !== baseEol || mode !== base.mode);
+
   const start = base ? base.lines : file.skeleton || [];
   const accepted = file.regions.filter(
-    (r) => !r.skeleton && enough(supporters(r.variants[0]).length, n, threshold),
+    (r) => !r.skeleton && !r.meta && enough(supporters(r.variants[0]).length, n, threshold),
   );
   // A new file whose content is identical across its authors is one region.
   if (!base && !file.skeleton) {
     const r = file.regions[0];
-    return { path: target, mode: modeOf(r.variants[0].attempts), lines: r.variants[0].lines };
+    return { path: target, mode: modeOf(r.variants[0].attempts), lines: r.variants[0].lines, eol, encoding: entry.encoding };
   }
-  if (base && !accepted.length) return removeOld ? keepBase(base, target, removeOld) : null;
+  if (base && !accepted.length && !metaChanged) return removeOld ? keepBase(base, target, removeOld) : null;
 
   const lines = [];
   let pos = 0;
@@ -80,7 +94,7 @@ export function consensusForFile(file, n, threshold) {
     const empty = present.filter((i) => sides[i].lines.length === 0);
     if (!enough(empty.length, n, threshold)) return null;
   }
-  return { path: target, removeOld, mode: base ? base.mode : modeOf(present), lines };
+  return { path: target, removeOld, mode, lines, eol, encoding: entry.encoding };
 }
 
 const keepBase = (base, target, removeOld) => ({ path: target, removeOld, mode: base.mode, sha: base.sha });
@@ -89,25 +103,31 @@ const keepBase = (base, target, removeOld) => ({ path: target, removeOld, mode: 
  * Create `branch` pointing at a commit on top of the base that holds the
  * agreed changes. Does not touch the index or the working tree.
  */
-export function writeConsensusBranch(cwd, model, branch, { threshold = 'majority', force = false } = {}) {
+export function writeConsensusBranch(dir, model, branch, { threshold = 'majority', force = false } = {}) {
+  // Index paths are relative to the top of the repository, wherever we were started.
+  const cwd = git(['rev-parse', '--show-toplevel'], { cwd: dir });
   const n = model.attempts.length;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'quorum-diff-'));
   const env = { GIT_INDEX_FILE: path.join(tmp, 'index') };
   let changed = 0;
   try {
     git(['read-tree', model.base.commit], { cwd, env });
-    for (const file of model.files) {
-      const c = consensusForFile(file, n, threshold);
-      if (!c) continue;
-      changed++;
+    const plan = model.files.map((file) => consensusForFile(file, n, threshold)).filter(Boolean);
+    // Removals first: a folder that became a file needs its old entries gone
+    // before the file can be added.
+    for (const c of plan) {
       if (c.removeOld) git(['update-index', '--force-remove', '--', c.removeOld], { cwd, env });
-      if (c.remove) {
-        git(['update-index', '--force-remove', '--', c.path], { cwd, env });
-        continue;
-      }
+      if (c.remove) git(['update-index', '--force-remove', '--', c.path], { cwd, env });
+    }
+    for (const c of plan) {
+      changed++;
+      if (c.remove) continue;
       const sha =
         c.sha ??
-        git(['hash-object', '-w', '--stdin'], { cwd, input: c.lines.length ? c.lines.join('\n') + '\n' : '' });
+        git(['hash-object', '-w', '--stdin'], {
+          cwd,
+          input: Buffer.from(c.lines.length ? c.lines.join('\n') + (c.eol === false ? '' : '\n') : '', c.encoding || 'utf8'),
+        });
       git(['update-index', '--add', '--cacheinfo', `${c.mode},${sha},${c.path}`], { cwd, env });
     }
     const tree = git(['write-tree'], { cwd, env });

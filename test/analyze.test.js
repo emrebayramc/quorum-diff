@@ -142,12 +142,16 @@ test('scores: agreement matrix, missed and solo counts', () => {
 });
 
 test('suggest prefers passing attempts and reports ties', () => {
-  const mk = (agreement, missed = 0) => ({ agreement, missed, dissent: 0, solo: 0 });
+  const mk = (agreement, missed = 0, regions = 3) => ({ agreement, missed, dissent: 0, solo: 0, regions });
   const scores = { attempts: [mk(0.9), mk(0.5), mk(0.6)] };
   assert.equal(suggest(scores, null).pick, 0);
   assert.equal(suggest(scores, [{ ok: false }, { ok: true }, { ok: true }]).pick, 2);
   assert.equal(suggest(scores, [{ ok: false }, { ok: false }, { ok: false }]).pick, null);
   assert.equal(suggest({ attempts: [mk(0.5), mk(0.5)] }, null).pick, null);
+  // An attempt that changed nothing is never the pick, however little it "disagrees".
+  assert.equal(suggest({ attempts: [mk(0, 0, 2), mk(0, 0, 0)] }, null).pick, 0);
+  assert.equal(suggest({ attempts: [mk(0, 0, 0), mk(0, 0, 0)] }, null).pick, null);
+  assert.equal(suggest({ attempts: [mk(0, 0, 2), mk(0, 0, 0)] }, [{ ok: false }, { ok: true }]).pick, null);
 });
 
 test('versions that differ only in blank lines are one version', () => {

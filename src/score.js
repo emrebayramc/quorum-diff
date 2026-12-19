@@ -79,15 +79,18 @@ export function score(files, n) {
  * check (when one was run), the one the others agree with most.
  */
 export function suggest(scores, checks) {
-  const n = scores.attempts.length;
-  let pool = scores.attempts.map((_, i) => i);
+  // An attempt that changed nothing is not a starting point.
+  let pool = scores.attempts.map((_, i) => i).filter((i) => scores.attempts[i].regions > 0);
+  if (!pool.length) return { pick: null, why: 'no attempt changed anything' };
   const reasons = [];
   if (checks) {
     const passing = pool.filter((i) => checks[i] && checks[i].ok);
-    if (passing.length === 0) return { pick: null, why: 'no attempt passes the check' };
-    if (passing.length < n) reasons.push('passes the check');
+    if (passing.length === 0) return { pick: null, why: 'no attempt that changed something passes the check' };
     if (passing.length === 1) return { pick: passing[0], why: 'the only attempt that passes the check' };
+    if (!checks.every((c) => c && c.ok)) reasons.push('passes the check');
     pool = passing;
+  } else if (pool.length === 1) {
+    return { pick: pool[0], why: 'the only attempt that changed anything' };
   }
   const rank = (i) => {
     const a = scores.attempts[i];

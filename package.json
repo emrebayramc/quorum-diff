@@ -1,6 +1,6 @@
 {
   "name": "quorum-diff",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "N-way diff for parallel coding-agent attempts: see where they agree, where one went alone, and where they disagree.",
   "type": "module",
   "bin": {

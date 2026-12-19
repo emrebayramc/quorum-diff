@@ -102,7 +102,7 @@ export function analyzeLines(base, versions, key = (s) => s, { strict = false } 
         shift[i] += e.ins.length - e.del;
       }
       for (; at < c.hi; at++) lines.push(base[at]);
-      const sig = lines.map(key).join('\n');
+      const sig = JSON.stringify(lines.map(key)); // [] and [''] must differ
       const g = groups.get(sig);
       if (g) g.attempts.push(i);
       else groups.set(sig, { attempts: [i], lines });
@@ -160,6 +160,10 @@ function mergeBlank(groups, key) {
 // Short lines such as "}" or "break;" turn up in unrelated places. Only treat
 // an insertion as "the same lines somewhere else" when it has some substance.
 const MIN_MOVED_CHARS = 12;
+// …and only when the two places are this close. The same line added to two
+// different blocks further apart (two services in a compose file) is two changes.
+const MAX_MOVED_GAP = 3;
+const gap = (p, q) => Math.max(0, p.start - q.end, q.start - p.end);
 
 /** The non-blank lines a version adds, if adding is all it does. */
 function insertedSignature(region, variant, key) {
@@ -199,7 +203,7 @@ function absorbMoved(regions, key, n) {
     let changed = false;
     for (const other of list) {
       if (other.r === host.r || other.r.variants.length !== 1 || absorbed.includes(other.r)) continue;
-      if (other.v.elsewhere) continue;
+      if (other.v.elsewhere || gap(other.r, host.r) > MAX_MOVED_GAP) continue;
       if (!other.v.attempts.every((i) => host.r.untouched.includes(i))) continue;
       (host.v.elsewhere ||= []).push({ attempts: other.v.attempts, line: other.r.start + 1 });
       host.r.untouched = host.r.untouched.filter((i) => !other.v.attempts.includes(i));
@@ -232,24 +236,67 @@ function absorbMoved(regions, key, n) {
  * @param {(s: string) => string} key
  */
 export function analyzeEntry(entry, key = (s) => s, opts = {}) {
+  const { base, sides } = entry;
+  const opaque = (base && base.opaque) || sides.some((s) => s && s.opaque);
+  if (opaque) {
+    const stats = sides.map((s) => (s ? { status: s.status, adds: 0, dels: 0 } : null));
+    return { path: entry.path, isNew: !base, stats, regions: [opaqueRegion(sides)], absorbed: [] };
+  }
+  const file = analyzeText(entry, key, opts);
+  file.regions.push(...metaRegions(entry));
+  return file;
+}
+
+const MODE_NAME = { 100644: 'regular file', 100755: 'executable' };
+const modeText = (m) => `mode ${m}${MODE_NAME[m] ? ` (${MODE_NAME[m]})` : ''}`;
+const eolText = (eol) => (eol ? 'newline at end of file' : 'no newline at end of file');
+
+/**
+ * A file's name, its mode and whether it ends with a newline are not lines,
+ * but attempts can agree or disagree on them like on anything else. Each
+ * aspect some attempt changed becomes one region, so it is counted, shown and
+ * can make a comparison contested.
+ * @param {Entry} entry
+ * @returns {Region[]}
+ */
+function metaRegions(entry) {
+  const { base, sides } = entry;
+  const n = sides.length;
+  const alive = sides.map((s, i) => (s && s.status !== 'D' ? i : -1)).filter((i) => i >= 0);
+  const out = [];
+  const add = (meta, baseText, valueOf, text) => {
+    const groups = new Map();
+    for (const i of alive) {
+      const v = valueOf(sides[i]);
+      if (v === undefined) continue;
+      const g = groups.get(v);
+      if (g) g.attempts.push(i);
+      else groups.set(v, { attempts: [i], lines: [text(v)] });
+    }
+    if (!groups.size) return;
+    const changed = new Set([...groups.values()].flatMap((g) => g.attempts));
+    const untouched = sides.map((_, i) => i).filter((i) => !changed.has(i));
+    const region = { kind: '', meta, start: 0, end: 0, base: baseText === null ? [] : [baseText], variants: [...groups.values()], untouched, pos: new Array(n).fill(null) };
+    out.push(rank(region, n));
+  };
+
+  if (base) {
+    const baseEol = base.eol !== false;
+    add('name', entry.path, (s) => s.renamedTo || undefined, (v) => v);
+    add('mode', modeText(base.mode), (s) => (s.mode !== base.mode ? s.mode : undefined), modeText);
+    add('eol', eolText(baseEol), (s) => (s.eol === !baseEol ? s.eol : undefined), eolText);
+  } else if (new Set(alive.map((i) => sides[i].eol)).size > 1) {
+    // A new file has no earlier state; it only matters when its authors differ.
+    add('eol', null, (s) => s.eol, eolText);
+  }
+  return out;
+}
+
+function analyzeText(entry, key, opts) {
   const { path, base, sides } = entry;
   const n = sides.length;
   const stats = sides.map((s) => (s ? { status: s.status, adds: 0, dels: 0 } : null));
-  const notes = [];
-  const file = { path, isNew: !base, stats, regions: [], absorbed: [], notes };
-
-  sides.forEach((s, i) => {
-    if (s?.renamedTo) notes.push({ attempt: i, text: `renamed to ${s.renamedTo}` });
-    if (s && base && s.status !== 'D' && s.mode !== base.mode) {
-      notes.push({ attempt: i, text: `mode ${base.mode} → ${s.mode}` });
-    }
-  });
-
-  const opaque = (base && base.opaque) || sides.some((s) => s && s.opaque);
-  if (opaque) {
-    file.regions.push(opaqueRegion(sides));
-    return file;
-  }
+  const file = { path, isNew: !base, stats, regions: [], absorbed: [] };
 
   if (base) {
     const versions = sides.map((s) => {
@@ -282,7 +329,7 @@ export function analyzeEntry(entry, key = (s) => s, opts = {}) {
       stats[i].adds = s.lines.length;
     }
   });
-  const sig = (i) => sides[i].lines.map(key).join('\n');
+  const sig = (i) => JSON.stringify(sides[i].lines.map(key));
   const same = who.every((i) => sig(i) === sig(who[0]));
   if (who.length === 1 || same) {
     const pos = sides.map((s) => (s ? 1 : null));
