@@ -195,15 +195,24 @@ function absorbMoved(regions, key, n) {
       else bySig.set(sig, [{ r, v }]);
     }
   }
+  // Places that are close to each other form a group; each group folds on its own.
+  const groups = [];
+  for (const all of bySig.values()) {
+    let last = null;
+    for (const it of [...all].sort((p, q) => p.r.start - q.r.start)) {
+      if (last && gap(last[last.length - 1].r, it.r) <= MAX_MOVED_GAP) last.push(it);
+      else groups.push((last = [it]));
+    }
+  }
   const absorbed = [];
-  for (const list of bySig.values()) {
+  for (const list of groups) {
     if (list.length < 2) continue;
     const host = [...list].sort((p, q) => q.v.attempts.length - p.v.attempts.length)[0];
     if (absorbed.includes(host.r)) continue;
     let changed = false;
     for (const other of list) {
       if (other.r === host.r || other.r.variants.length !== 1 || absorbed.includes(other.r)) continue;
-      if (other.v.elsewhere || gap(other.r, host.r) > MAX_MOVED_GAP) continue;
+      if (other.v.elsewhere) continue;
       if (!other.v.attempts.every((i) => host.r.untouched.includes(i))) continue;
       (host.v.elsewhere ||= []).push({ attempts: other.v.attempts, line: other.r.start + 1 });
       host.r.untouched = host.r.untouched.filter((i) => !other.v.attempts.includes(i));
@@ -240,7 +249,8 @@ export function analyzeEntry(entry, key = (s) => s, opts = {}) {
   const opaque = (base && base.opaque) || sides.some((s) => s && s.opaque);
   if (opaque) {
     const stats = sides.map((s) => (s ? { status: s.status, adds: 0, dels: 0 } : null));
-    return { path: entry.path, isNew: !base, stats, regions: [opaqueRegion(sides)], absorbed: [] };
+    const content = opaqueRegion(sides, base);
+    return { path: entry.path, isNew: !base, stats, regions: [...(content ? [content] : []), ...metaRegions(entry, ['name'])], absorbed: [] };
   }
   const file = analyzeText(entry, key, opts);
   file.regions.push(...metaRegions(entry));
@@ -259,12 +269,13 @@ const eolText = (eol) => (eol ? 'newline at end of file' : 'no newline at end of
  * @param {Entry} entry
  * @returns {Region[]}
  */
-function metaRegions(entry) {
+function metaRegions(entry, aspects = ['name', 'mode', 'eol']) {
   const { base, sides } = entry;
   const n = sides.length;
   const alive = sides.map((s, i) => (s && s.status !== 'D' ? i : -1)).filter((i) => i >= 0);
   const out = [];
   const add = (meta, baseText, valueOf, text) => {
+    if (!aspects.includes(meta)) return;
     const groups = new Map();
     for (const i of alive) {
       const v = valueOf(sides[i]);
@@ -285,9 +296,11 @@ function metaRegions(entry) {
     add('name', entry.path, (s) => s.renamedTo || undefined, (v) => v);
     add('mode', modeText(base.mode), (s) => (s.mode !== base.mode ? s.mode : undefined), modeText);
     add('eol', eolText(baseEol), (s) => (s.eol === !baseEol ? s.eol : undefined), eolText);
-  } else if (new Set(alive.map((i) => sides[i].eol)).size > 1) {
-    // A new file has no earlier state; it only matters when its authors differ.
-    add('eol', null, (s) => s.eol, eolText);
+  } else {
+    // A new file has no earlier state; these only matter when its authors differ.
+    const differ = (of) => new Set(alive.map((i) => of(sides[i]))).size > 1;
+    if (differ((s) => s.mode)) add('mode', null, (s) => s.mode, modeText);
+    if (differ((s) => s.eol)) add('eol', null, (s) => s.eol, eolText);
   }
   return out;
 }
@@ -369,12 +382,14 @@ function analyzeText(entry, key, opts) {
   return file;
 }
 
-function opaqueRegion(sides) {
+function opaqueRegion(sides, base) {
   const n = sides.length;
   const groups = new Map();
   const untouched = [];
   sides.forEach((s, i) => {
-    if (!s) return untouched.push(i);
+    // Renamed but otherwise as in the base: the name is its own region.
+    const same = s && base && s.status !== 'D' && s.sha === base.sha && s.mode === base.mode;
+    if (!s || same) return untouched.push(i);
     const sig = s.status === 'D' ? 'deleted' : `${s.sha}:${s.mode}`;
     const g = groups.get(sig);
     if (g) g.attempts.push(i);
@@ -387,6 +402,7 @@ function opaqueRegion(sides) {
       });
     }
   });
+  if (!groups.size) return null;
   const variants = [...groups.values()].sort(
     (p, q) => q.attempts.length - p.attempts.length || p.attempts[0] - q.attempts[0],
   );

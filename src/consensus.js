@@ -8,7 +8,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { git, gitTry } from './git.js';
+import { git, gitTry, gitRaw } from './git.js';
 import { supporters } from './analyze.js';
 
 const enough = (k, n, threshold) => (threshold === 'unanimous' ? k === n : k * 2 > n);
@@ -45,10 +45,17 @@ export function consensusForFile(file, n, threshold) {
     return i === undefined ? (base ? base.mode : '100644') : sides[i].mode;
   };
 
-  const first = file.regions[0];
-  if (first && first.opaque) {
-    const top = first.variants[0];
-    if (!enough(supporters(top).length, n, threshold)) return removeOld ? keepBase(base, target, removeOld) : null;
+  // The mode most of the given attempts have; the earliest attempt wins a tie.
+  const commonMode = (attempts) => {
+    const count = new Map();
+    for (const i of attempts) count.set(sides[i].mode, (count.get(sides[i].mode) || 0) + 1);
+    return [...count].sort((p, q) => q[1] - p[1])[0]?.[0] ?? '100644';
+  };
+
+  if ((base && base.opaque) || sides.some((s) => s && s.opaque)) {
+    // No content region means the attempts only renamed the file.
+    const top = file.regions.find((r) => r.opaque)?.variants[0];
+    if (!top || !enough(supporters(top).length, n, threshold)) return removeOld ? keepBase(base, target, removeOld) : null;
     if (top.deleted) return { path: file.path, remove: true };
     return { path: target, removeOld, mode: modeOf(top.attempts), sha: sides[top.attempts[0]].sha };
   }
@@ -61,7 +68,7 @@ export function consensusForFile(file, n, threshold) {
   const baseEol = base ? base.eol !== false : true;
   const flipped = alive.filter((i) => sides[i].eol === !baseEol);
   const eol = enough(flipped.length, n, threshold) ? !baseEol : baseEol;
-  let mode = base ? base.mode : modeOf(alive);
+  let mode = base ? base.mode : commonMode(alive);
   if (base) {
     const modes = new Map();
     for (const i of alive) if (sides[i].mode !== base.mode) modes.set(sides[i].mode, (modes.get(sides[i].mode) || 0) + 1);
@@ -76,7 +83,7 @@ export function consensusForFile(file, n, threshold) {
   // A new file whose content is identical across its authors is one region.
   if (!base && !file.skeleton) {
     const r = file.regions[0];
-    return { path: target, mode: modeOf(r.variants[0].attempts), lines: r.variants[0].lines, eol, encoding: entry.encoding };
+    return { path: target, mode, lines: r.variants[0].lines, eol, encoding: entry.encoding };
   }
   if (base && !accepted.length && !metaChanged) return removeOld ? keepBase(base, target, removeOld) : null;
 
@@ -105,11 +112,13 @@ const keepBase = (base, target, removeOld) => ({ path: target, removeOld, mode: 
  */
 export function writeConsensusBranch(dir, model, branch, { threshold = 'majority', force = false } = {}) {
   // Index paths are relative to the top of the repository, wherever we were started.
-  const cwd = git(['rev-parse', '--show-toplevel'], { cwd: dir });
+  // A bare repository has no top, and needs none: only the object store is written.
+  const cwd = gitTry(['rev-parse', '--show-toplevel'], { cwd: dir }) || dir;
   const n = model.attempts.length;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'quorum-diff-'));
   const env = { GIT_INDEX_FILE: path.join(tmp, 'index') };
   let changed = 0;
+  const skipped = [];
   try {
     git(['read-tree', model.base.commit], { cwd, env });
     const plan = model.files.map((file) => consensusForFile(file, n, threshold)).filter(Boolean);
@@ -119,9 +128,25 @@ export function writeConsensusBranch(dir, model, branch, { threshold = 'majority
       if (c.removeOld) git(['update-index', '--force-remove', '--', c.removeOld], { cwd, env });
       if (c.remove) git(['update-index', '--force-remove', '--', c.path], { cwd, env });
     }
+    // What the tree holds now, to catch an agreed file that needs a path the
+    // attempts did not agree to free (one deleted the old file, one renamed
+    // it: neither has a majority, so it stays, and nothing can go under it).
+    const files = new Set(gitRaw(['ls-files', '-z'], { cwd, env }).toString().split('\0').filter(Boolean));
+    const dirs = new Set();
+    const parents = (p) => p.split('/').slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join('/'));
+    for (const f of files) for (const d of parents(f)) dirs.add(d);
     for (const c of plan) {
+      if (c.remove) {
+        changed++;
+        continue;
+      }
+      if (dirs.has(c.path) || parents(c.path).some((d) => files.has(d))) {
+        skipped.push(c.path);
+        continue;
+      }
       changed++;
-      if (c.remove) continue;
+      files.add(c.path);
+      for (const d of parents(c.path)) dirs.add(d);
       const sha =
         c.sha ??
         git(['hash-object', '-w', '--stdin'], {
@@ -146,7 +171,7 @@ export function writeConsensusBranch(dir, model, branch, { threshold = 'majority
         };
     const commit = git(['commit-tree', tree, '-p', model.base.commit, '-m', msg], { cwd, env: ident });
     git(['branch', ...(force ? ['--force'] : []), branch, commit], { cwd });
-    return { commit, files: changed };
+    return { commit, files: changed, skipped };
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

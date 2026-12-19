@@ -111,7 +111,7 @@ function branch(dir, name, files) {
 function roundTrip(model, label) {
   const n = model.attempts.length;
   for (const f of model.files) {
-    if (f.regions[0]?.opaque) continue;
+    if (f.entry.base?.opaque || f.entry.sides.some((s) => s && s.opaque)) continue;
     const { base, sides } = f.entry;
     const start = base ? base.lines : f.skeleton || [];
     const regions = [...f.regions, ...f.absorbed].filter((r) => !r.skeleton && !r.meta).sort((p, q) => p.start - q.start || p.end - q.end);

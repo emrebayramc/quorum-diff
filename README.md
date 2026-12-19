@@ -182,11 +182,15 @@ Anything else that can run without a terminal works through `--agent`. The comma
 quorum-diff fanout --agent mine='my-agent --prompt-file "$QUORUM_TASK_FILE"' --agents mine:2,claude "…"
 ```
 
-Each agent's output goes to `<dir>/<name>.log`. Agents don't need to commit: the comparison reads the worktrees as they are.
+Each agent's output goes to a log file under `<dir>/.quorum-diff/`; the path is printed when the agents finish. Agents don't need to commit: the comparison reads the worktrees as they are, against the commit the agents started from.
+
+Wrong options, an invalid name or a branch that already exists stop `fanout` before any agent starts, and nothing is left behind. It exits 1 when no agent changed anything. A task that starts with `-` (a Markdown list, say) has to come from `--task-file`.
 
 **The agents edit files and run commands on your machine**, with whatever permissions their own command line gives them. The built-in commands allow edits inside the worktree and nothing broader. Read a command before you pass it to `--agent`.
 
-When you are done, `quorum-diff clean` lists the worktrees whose branch starts with the prefix, and `quorum-diff clean --yes` removes them and their branches. Uncommitted work in them is lost, so merge or cherry-pick what you want first.
+When you are done, `quorum-diff clean` lists what it would remove and `quorum-diff clean --yes` removes it. Uncommitted work and unmerged commits in the attempts are lost, so merge or cherry-pick what you want first; the list marks the attempts that have either.
+
+`fanout` records what it creates inside the repository's `.git` folder, and `clean` removes exactly that: the worktrees, their branches and the logs, also when an agent switched branches or you deleted the folder by hand. Files that were already in the attempts folder stay. Worktrees you made yourself on a branch that starts with the prefix are removed too, with their branch and nothing else; branches without a worktree are never touched.
 
 ## Recipes
 
@@ -237,7 +241,7 @@ quorum-diff 'attempt/*' --exit-code --only contested || echo "needs a human"
 6. Two kinds of difference are not treated as disagreement, because a reviewer wouldn't either (`--strict` turns both off):
    - versions that differ only in blank lines are one version;
    - the same lines inserted a few lines apart (a new entry two lines further down a list, an early return before or after a blank line) are one change. The report says who placed it where. This applies only within three lines, and never to very short lines such as `}`: the same line added to two different blocks of a file is two changes.
-7. A file's name, its mode and whether it ends with a newline are compared the same way. Each one that some attempt changed is a region of its own (`path (file name)`, `path (file mode)`, `path (end of file)`), so three attempts that rename a file to three different names show up as contested.
+7. A file's name, its mode and whether it ends with a newline are compared the same way, for binary files too (their name). Each one that some attempt changed is a region of its own (`path (file name)`, `path (file mode)`, `path (end of file)`), so three attempts that rename a file to three different names show up as contested.
 
 When a version is mostly the same as the most supported one, it is shown as a diff against that version instead of against the base, so the actual disagreement stands out.
 
@@ -251,21 +255,31 @@ When a version is mostly the same as the most supported one, it is shown as a di
 - Attempts must be branches or worktrees of one repository. Separate clones are not supported.
 - Binary files, symlinks, submodules and files over 1 MB are compared as a whole.
 - Files in a legacy encoding (Latin-1, Windows-1252) are compared and written back byte for byte, and shown as Latin-1.
-- Two branches that point at the same commit are two attempts. The same branch named twice is one.
+- Two branches that point at the same commit are two attempts. The same branch named twice, or a branch and the folder it is checked out in, is one.
+- The consensus branch leaves out an agreed new file when it needs a path that the attempts did not agree to free, and says so.
+- If an attempt is literally named `fanout` or `clean`, put `compare` first: `quorum-diff compare clean other`.
 - A check started with `--run` for a branch that is not checked out anywhere, or whose checkout has uncommitted edits, runs in a temporary checkout of the commit, which has no installed dependencies. Pass worktree folders to run checks in place, uncommitted work included.
 - Not tested on Windows.
 
 ## Field test
 
-The first real run used three agent CLIs on their default models (Claude Code, Codex and Antigravity's `agy`), each given the same task on this repository in its own worktree: add a `--stat` flag. All three finished without committing and all three passed the test suite, so `--run` could not separate them. The report came back as:
+quorum-diff is tested on itself: real agent CLIs on their default models get a real task on this repository, each in its own worktree, and the report is read for what it shows and what it gets wrong.
 
-```
-10 changed regions: 3 contested · 2 solo · 5 unanimous
-```
+**Six attempts at one feature.** The task: add a `--context <n>` option that shows unchanged base lines around each region, with validation, docs and tests. One `fanout` ran Claude Code, Codex and Antigravity's `agy`; a second ran Claude Code three times (`claude:3`). All six finished in two to four minutes without committing, and all six passed the test suite, so `--run` could not separate them.
 
-The five unanimous regions were the implementation: all three wrote the same early return in both renderers and the same option declaration. The contested and solo regions were the help text, the README row, and three differently written tests, which is where the attempts actually differ.
+| run | regions | contested | solo | majority | unanimous | pairwise agreement |
+|---|---|---|---|---|---|---|
+| claude, codex, agy | 32 | 11 | 17 | 0 | 4 | 14–17% |
+| claude ×3 | 20 | 10 | 1 | 5 | 4 | 20–45% |
+| all six | 33 | 16 | 13 | 1 | 3 | 12–42% |
 
-That run is also why blank-line and placement differences are folded by default. Before that change the same three attempts scored 5% agreement, because two of them put the identical line one position apart.
+What the report showed:
+
+- **A design decision the task left open.** Every attempt wrote a helper that picks the context lines, and it is one contested region. Two attempts take the n lines on each side. Three stop at a neighbouring region, so a line another attempt changed is never shown as "unchanged". One stops at neighbouring regions but not at insertions. Three behaviours, all behind a green suite, because each agent tested its own reading. Two attempts of the same model landed on different sides.
+- **A change outside the task.** `agy` also changed the existing number parser so an empty string is no longer read as 0. It is listed as a solo region in a function the task never mentioned.
+- **The limit of comparing text.** Two attempts whose output is byte-for-byte identical on the demo repository score 15% agreement with each other, because they named things differently. On an open task the percentage is low for everyone; the list of regions is the useful part.
+
+**Three attempts at a small flag.** An earlier run asked for `--stat`. The three implementations were identical and the report said so: 5 unanimous regions for the code, 3 contested and 2 solo for the help text, README row and tests. That run is why blank-line and placement differences are folded by default: before that change the same attempts scored 5% agreement, because two of them put the identical line one position apart.
 
 ## Development
 

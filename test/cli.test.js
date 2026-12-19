@@ -476,3 +476,119 @@ test('--timeout stops a check together with the processes it started', async (t)
   assert.ok(Date.now() - started < 10_000, 'did not wait for the sleep');
   assert.match(res.err, /A x: timed out after 1\.\ds/);
 });
+
+test('second review: binary renames, new-file modes, path conflicts, duplicates, bare repositories', async (t) => {
+  const { dir, root } = repo(t);
+  const attempt = (name, fn) => {
+    sh(dir, 'checkout', '-q', '-b', name, 'main');
+    fn();
+    sh(dir, 'add', '-A');
+    sh(dir, 'commit', '-q', '--allow-empty', '-m', name);
+    sh(dir, 'checkout', '-q', 'main');
+  };
+  const json = async (...args) => JSON.parse((await run(dir, ...args, '--format', 'json')).out);
+  const kinds = (j) => Object.fromEntries(j.files.map((f) => [f.path, f.regions.map((r) => [r.kind, r.aspect ?? (r.opaque ? 'binary' : 'lines')].join(' '))]));
+
+  // Three names for one binary file is a disagreement, and says nothing about its content.
+  const picture = Buffer.alloc(4000, 7);
+  picture[0] = 0;
+  fs.writeFileSync(path.join(dir, 'big.bin'), picture);
+  sh(dir, 'add', '-A');
+  sh(dir, 'commit', '-q', '-m', 'picture');
+  for (const n of ['a', 'b', 'c']) attempt(`bin/${n}`, () => sh(dir, 'mv', 'big.bin', `${n}.bin`));
+  assert.deepEqual(kinds(await json('bin/*')), { 'big.bin': ['contested name'] });
+  assert.equal((await run(dir, 'bin/*', '--exit-code')).code, 1);
+  // Two agree on the name, one of them also changes the content a little.
+  attempt('bin/d', () => {
+    sh(dir, 'mv', 'big.bin', 'a.bin');
+    picture[100] = 9;
+    fs.writeFileSync(path.join(dir, 'a.bin'), picture);
+  });
+  assert.deepEqual(kinds(await json('bin/a', 'bin/d', 'bin/c')), { 'big.bin': ['solo binary', 'majority name'] });
+  assert.deepEqual(kinds(await json('bin/a', 'bin/d')), { 'big.bin': ['solo binary', 'unanimous name'] });
+  assert.equal((await run(dir, 'bin/a', 'bin/d', 'bin/a', '--consensus-branch', 'bin-agreed')).code, 0);
+  assert.equal(sh(dir, 'rev-parse', 'bin-agreed^{tree}'), sh(dir, 'rev-parse', 'bin/a^{tree}'));
+
+  // A new file's mode is compared, and the majority's mode wins whatever the order.
+  const script = (exec) => () => {
+    fs.writeFileSync(path.join(dir, 'run.sh'), '#!/bin/sh\necho hi\n');
+    if (exec) fs.chmodSync(path.join(dir, 'run.sh'), 0o755);
+  };
+  attempt('m/y', script(false));
+  attempt('m/x1', script(true));
+  attempt('m/x2', script(true));
+  assert.deepEqual(kinds(await json('m/y', 'm/x1', 'm/x2')), { 'run.sh': ['unanimous lines', 'majority mode'] });
+  for (const order of [['m/y', 'm/x1', 'm/x2'], ['m/x1', 'm/x2', 'm/y']]) {
+    assert.equal((await run(dir, ...order, '--consensus-branch', 'mode-agreed', '--force')).code, 0);
+    assert.match(sh(dir, 'ls-tree', 'mode-agreed', 'run.sh'), /^100755 /);
+  }
+
+  // An agreed new file under a path the attempts did not agree to free is left out, not a crash.
+  attempt('df/a', () => {
+    sh(dir, 'rm', '-q', 'gone.txt');
+    write(dir, 'gone.txt/f', ['new']);
+  });
+  attempt('df/b', () => {
+    sh(dir, 'mv', 'gone.txt', 'z.txt');
+    write(dir, 'gone.txt/f', ['new']);
+  });
+  attempt('df/c', () => {});
+  const df = await run(dir, 'df/*', '--consensus-branch', 'df-agreed');
+  assert.equal(df.code, 0, df.err);
+  assert.match(df.err, /left out gone\.txt\/f/);
+  assert.equal(sh(dir, 'rev-parse', 'df-agreed^{tree}'), sh(dir, 'rev-parse', 'main^{tree}'));
+
+  // A branch and the folder it is checked out in are one attempt, however it is spelled.
+  attempt('dup/a', () => write(dir, 'a.txt', edit({ two: 'A' })));
+  attempt('dup/b', () => write(dir, 'a.txt', edit({ two: 'B' })));
+  const wt = path.join(root, 'wt-a');
+  sh(dir, 'worktree', 'add', '-q', wt, 'dup/a');
+  for (const specs of [[wt, 'dup/a', 'dup/b'], ['dup/a', 'refs/heads/dup/a', 'dup/b'], ['--worktrees', 'dup/*']]) {
+    const j = await json(...specs);
+    assert.equal(j.attempts.length, 2, specs.join(' '));
+    assert.deepEqual(kinds(j), { 'a.txt': ['contested lines'] });
+  }
+  sh(dir, 'worktree', 'remove', '--force', wt);
+
+  // The same line added close together folds, even when a third attempt put it far away.
+  const numbered = Array.from({ length: 30 }, (_, i) => `line number ${i + 1}`);
+  write(dir, 'n.txt', numbered);
+  sh(dir, 'add', '-A');
+  sh(dir, 'commit', '-q', '-m', 'numbered');
+  const withLine = (at) => () => {
+    const lines = numbered.slice();
+    lines.splice(at, 0, 'const retries = options.retries ?? 3;');
+    write(dir, 'n.txt', lines);
+  };
+  attempt('near/far', withLine(2));
+  attempt('near/c', withLine(20));
+  attempt('near/d', withLine(22));
+  assert.deepEqual(kinds(await json('near/*')), { 'n.txt': ['solo lines', 'majority lines'] });
+
+  // An idle attempt that passes the check is not what makes the pick "the only one".
+  attempt('idle/a', () => write(dir, 'a.txt', edit({ two: 'A' })));
+  sh(dir, 'branch', 'idle/b');
+  const pick = await run(dir, 'idle/a', 'idle/b', '--run', 'true', '--stat');
+  assert.match(pick.out, /the only attempt that changed something and passes the check/);
+  assert.equal((await run(dir, 'idle/a', 'idle/b', '--run', 'true', '--timeout', '0')).code, 2);
+  const nodir = await run(dir, 'idle/a', 'dup/b', '--html', 'nodir/r.html');
+  assert.equal(nodir.code, 2);
+  assert.match(nodir.err, /does not exist/);
+
+  // The consensus branch needs no working tree.
+  const bare = path.join(root, 'bare.git');
+  sh(dir, 'clone', '-q', '--bare', dir, bare);
+  const inBare = await run(bare, 'dup/a', 'idle/a', '--consensus-branch', 'agreed', '--stat');
+  assert.equal(inBare.code, 0, inBare.err);
+  assert.equal(sh(bare, 'rev-parse', 'agreed^{tree}'), sh(bare, 'rev-parse', 'dup/a^{tree}'));
+});
+
+test('a check is over when its command exits, even if it left a job running', async (t) => {
+  const { dir } = repo(t);
+  branch(dir, 'x', { 'a.txt': edit({ two: 'X' }) });
+  branch(dir, 'y', { 'a.txt': edit({ two: 'Y' }) });
+  const started = Date.now();
+  const res = await run(dir, 'x', 'y', '--run', '(sleep 6 &); true', '--timeout', '4', '--parallel', '--stat');
+  assert.ok(Date.now() - started < 3500, 'did not wait for the background job');
+  assert.match(res.err, /A x: pass/);
+});

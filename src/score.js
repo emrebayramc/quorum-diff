@@ -86,7 +86,10 @@ export function suggest(scores, checks) {
   if (checks) {
     const passing = pool.filter((i) => checks[i] && checks[i].ok);
     if (passing.length === 0) return { pick: null, why: 'no attempt that changed something passes the check' };
-    if (passing.length === 1) return { pick: passing[0], why: 'the only attempt that passes the check' };
+    if (passing.length === 1) {
+      const others = checks.filter((c) => c && c.ok).length > 1;
+      return { pick: passing[0], why: others ? 'the only attempt that changed something and passes the check' : 'the only attempt that passes the check' };
+    }
     if (!checks.every((c) => c && c.ok)) reasons.push('passes the check');
     pool = passing;
   } else if (pool.length === 1) {

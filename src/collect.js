@@ -42,10 +42,10 @@ export function resolveAttempts(cwd, specs, { worktrees = false } = {}) {
   /** @type {Attempt[]} */
   const out = [];
   const seen = new Set();
-  const push = (a) => {
-    // Only the same thing named twice is a duplicate. Two branches at one
-    // commit are two attempts that happened to do the same (or nothing).
-    const sig = `${a.kind}:${a.kind === 'worktree' ? a.dir : a.name}`;
+  const push = (a, sig) => {
+    // Only the same thing named twice is a duplicate: a branch given twice, or
+    // a branch and the folder it is checked out in. Two branches at one commit
+    // are two attempts that happened to do the same (or nothing).
     if (seen.has(sig)) return;
     seen.add(sig);
     out.push(a);
@@ -61,12 +61,14 @@ export function resolveAttempts(cwd, specs, { worktrees = false } = {}) {
       tree: snap.tree,
       dir,
       dirty: snap.dirty,
-    });
+    }, wt && wt.branch ? `branch:${wt.branch}` : `dir:${dir}`);
   };
   const fromRef = (ref) => {
     const commit = gitTry(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { cwd });
     if (!commit) throw new UsageError(`not a branch, commit or worktree folder: ${ref}`);
-    const wt = wts.find((w) => w.branch === ref && w.head === commit);
+    const full = gitTry(['rev-parse', '--symbolic-full-name', ref], { cwd });
+    const short = full && full.startsWith('refs/heads/') ? full.slice(11) : ref;
+    const wt = wts.find((w) => w.branch === short && w.head === commit);
     push({
       id: '',
       name: ref,
@@ -76,7 +78,7 @@ export function resolveAttempts(cwd, specs, { worktrees = false } = {}) {
       tree: git(['rev-parse', `${commit}^{tree}`], { cwd }),
       dir: wt ? wt.path : null,
       dirty: false,
-    });
+    }, full && full.startsWith('refs/heads/') ? `branch:${full.slice(11)}` : `ref:${ref}`);
   };
 
   if (worktrees) {
@@ -134,9 +136,14 @@ export function shorten(names) {
     while (i < prefix.length && i < n.length && prefix[i] === n[i]) i++;
     prefix = prefix.slice(0, i);
   }
-  const cut = Math.max(prefix.lastIndexOf('/'), prefix.lastIndexOf('-'), prefix.lastIndexOf('_')) + 1;
-  const out = names.map((n) => n.slice(cut));
-  return cut > 0 && out.every(Boolean) && new Set(out).size === names.length ? out : names;
+  // Prefer the shortest names, but not ones that say nothing: "claude-1" and
+  // "claude-2" stay as they are instead of becoming "1" and "2".
+  const cuts = [Math.max(prefix.lastIndexOf('/'), prefix.lastIndexOf('-'), prefix.lastIndexOf('_')) + 1, prefix.lastIndexOf('/') + 1];
+  for (const cut of cuts) {
+    const out = names.map((n) => n.slice(cut));
+    if (cut > 0 && out.every((n) => /[A-Za-z]/.test(n)) && new Set(out).size === names.length) return out;
+  }
+  return names;
 }
 
 export function resolveBase(cwd, attempts, baseSpec) {

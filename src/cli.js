@@ -69,13 +69,15 @@ Fanout
                              The task is in $QUORUM_TASK and, as a file, in
                              $QUORUM_TASK_FILE
       --task-file <file>     read the task from a file instead of the argument
-      --dir <folder>         where the worktrees go (default ../<repo>-attempts)
+      --dir <folder>         where the worktrees and logs go
+                             (default ../<repo>-attempts)
       --prefix <p>           branch prefix (default attempt/)
       --agent-timeout <min>  per-agent limit in minutes (default 30)
       --no-compare           stop after the agents finish
 
-  quorum-diff clean lists the worktrees whose branch starts with the prefix;
-  with --yes it removes them and their branches, uncommitted work included.
+  quorum-diff clean lists what a fanout with that prefix created, plus any
+  worktree on a branch starting with it; with --yes it removes them and their
+  branches, uncommitted work and unmerged commits included.
 
 Region kinds
   unanimous   every attempt made the same change
@@ -142,8 +144,15 @@ function parse(argv, extra = {}) {
 
 const number = (v, name, fallback) => {
   if (v === undefined) return fallback;
-  const x = Number(v);
-  if (!Number.isFinite(x) || x < 0) throw new UsageError(`${name}: expected a number, got ${v}`);
+  const x = v.trim() === '' ? NaN : Number(v);
+  if (!Number.isFinite(x) || x < 0) throw new UsageError(`${name}: expected a number, got ${v || 'nothing'}`);
+  return x;
+};
+
+/** A time limit: zero would stop the command before it starts. */
+const limit = (v, name, fallback) => {
+  const x = number(v, name, fallback);
+  if (!(x > 0)) throw new UsageError(`${name}: expected a number above 0, got ${v}`);
   return x;
 };
 
@@ -152,6 +161,7 @@ export async function build(cwd, specs, o = {}) {
   const key = o.ignoreWhitespace ? (s) => s.replace(/\s+/g, '') : (s) => s;
   const attempts = resolveAttempts(cwd, specs, { worktrees: o.worktrees });
   const base = resolveBase(cwd, attempts, o.base);
+  if (o.baseLabel) base.label = o.baseLabel;
   const files = collect(cwd, base, attempts, { pathspecs: o.pathspecs, key, strict: o.strict });
   const scores = score(files, attempts.length);
   const model = { base, attempts, files, scores, checks: null, suggestion: null, key };
@@ -215,8 +225,8 @@ export function toJSON(model) {
   };
 }
 
-/** Checks shared by every command that prints a comparison. */
-function viewOptions(values) {
+/** Checks shared by every command that prints a comparison. Nothing has run yet when these fail. */
+function viewOptions(cwd, values) {
   const format = values.format || 'text';
   if (!['text', 'md', 'json'].includes(format)) throw new UsageError(`--format: expected text, md or json, got ${format}`);
   const threshold = values.threshold || 'majority';
@@ -226,22 +236,39 @@ function viewOptions(values) {
     only = new Set(values.only.split(',').map((s) => s.trim()).filter(Boolean));
     for (const k of only) if (!KINDS.includes(k)) throw new UsageError(`--only: unknown kind ${k}. Kinds: ${KINDS.join(', ')}`);
   }
-  return { format, threshold, only, maxLines: number(values['max-lines'], '--max-lines', undefined) };
+  const html = values.html ? path.resolve(cwd, values.html) : null;
+  if (html && !fs.existsSync(path.dirname(html))) throw new UsageError(`--html: the folder ${path.dirname(html)} does not exist`);
+  const branch = values['consensus-branch'];
+  if (branch !== undefined) {
+    if (gitTry(['check-ref-format', '--branch', branch], { cwd }) === null) throw new UsageError(`--consensus-branch: ${branch || 'an empty name'} is not a valid branch name`);
+    if (!values.force && gitTry(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], { cwd })) {
+      throw new UsageError(`--consensus-branch: branch ${branch} already exists. Pass --force to replace it.`);
+    }
+  }
+  return {
+    format,
+    threshold,
+    only,
+    html,
+    maxLines: number(values['max-lines'], '--max-lines', undefined),
+    timeoutMs: Math.round(limit(values.timeout, '--timeout', 600) * 1000),
+  };
 }
 
 /** Compare the given attempts and write every requested output. Returns the exit code. */
 async function compare(cwd, specs, values, pathspecs, io) {
   const { stdout, stderr } = io;
-  const { format, threshold, only, maxLines } = viewOptions(values);
+  const { format, threshold, only, html, maxLines, timeoutMs } = viewOptions(cwd, values);
   const model = await build(cwd, specs, {
     base: values.base,
+    baseLabel: values.baseLabel,
     worktrees: values.worktrees,
     pathspecs,
     ignoreWhitespace: values['ignore-whitespace'],
     strict: values.strict,
     run: values.run,
     parallel: values.parallel,
-    timeoutMs: number(values.timeout, '--timeout', 600) * 1000,
+    timeoutMs,
     onCheckStart: (a) => stderr.write(`running check in ${a.id} ${a.name}…\n`),
     onCheckDone: (a, c) => stderr.write(`  ${a.id} ${a.name}: ${checkText(c)}${c.temp ? ' (temporary checkout)' : ''}\n`),
   });
@@ -265,13 +292,20 @@ async function compare(cwd, specs, values, pathspecs, io) {
     stdout.write(renderText(model, { ...view, color }) + '\n');
   }
 
-  if (values.html) {
-    fs.writeFileSync(path.resolve(cwd, values.html), renderHtml(model, { key: model.key }));
+  if (html) {
+    try {
+      fs.writeFileSync(html, renderHtml(model, { key: model.key }));
+    } catch (e) {
+      throw new UsageError(`--html: could not write ${values.html}: ${e.message}`);
+    }
     stderr.write(`wrote ${values.html}\n`);
   }
   if (values['consensus-branch']) {
     const res = writeConsensusBranch(cwd, model, values['consensus-branch'], { threshold, force: values.force });
     stderr.write(`created branch ${values['consensus-branch']} at ${res.commit.slice(0, 7)} (${res.files} file${res.files === 1 ? '' : 's'} with agreed changes)\n`);
+    if (res.skipped.length) {
+      stderr.write(`note: left out ${res.skipped.join(', ')}: the agreed change needs a path that the attempts did not agree to free\n`);
+    }
   }
   return values['exit-code'] && model.scores.totals.contested > 0 ? 1 : 0;
 }
@@ -282,7 +316,9 @@ async function fanoutCommand(argv, cwd, io) {
     io.stdout.write(HELP);
     return 0;
   }
-  viewOptions(values); // fail on a bad option before any agent is started
+  // Everything that can be wrong with the options fails here, before any agent is started.
+  viewOptions(cwd, values);
+  const timeoutMs = Math.round(limit(values['agent-timeout'], '--agent-timeout', 30) * 60_000);
   let task = positionals.join(' ');
   if (values['task-file']) {
     if (task) throw new UsageError('fanout: give the task as an argument or with --task-file, not both');
@@ -304,16 +340,22 @@ async function fanoutCommand(argv, cwd, io) {
     dir: values.dir,
     prefix: values.prefix,
     base: values.base,
-    timeoutMs: number(values['agent-timeout'], '--agent-timeout', 30) * 60_000,
+    timeoutMs,
     log: (line) => io.stderr.write(line + '\n'),
   });
   const idle = res.attempts.filter((a) => !a.changed);
   for (const a of idle) io.stderr.write(`note: ${a.name} changed nothing; see ${a.log}\n`);
-  io.stderr.write(`logs and worktrees are in ${res.dir}; remove them with: quorum-diff clean${values.prefix ? ` --prefix ${values.prefix}` : ''}\n`);
+  io.stderr.write(`worktrees are in ${res.dir}, logs in ${res.logs}; remove them with: quorum-diff clean${values.prefix ? ` --prefix ${values.prefix}` : ''}\n`);
+  if (idle.length === res.attempts.length) {
+    io.stderr.write('quorum-diff: no agent changed anything\n');
+    return 1;
+  }
   if (values['no-compare']) return 0;
   io.stderr.write('\n');
-  // The base is where the agents started, which is the fork point they share.
-  return compare(cwd, res.attempts.map((a) => a.path), { ...values, base: undefined, worktrees: false }, pathspecs, io);
+  // Compare against the commit the agents started from. The fork point of
+  // their branches can be later than that when two agents made the same commit.
+  const opts = { ...values, base: res.base, baseLabel: `start ${res.base.slice(0, 7)}`, worktrees: false };
+  return compare(cwd, res.attempts.map((a) => a.path), opts, pathspecs, io);
 }
 
 function cleanCommand(argv, cwd, io) {
@@ -322,21 +364,31 @@ function cleanCommand(argv, cwd, io) {
     io.stdout.write(HELP);
     return 0;
   }
-  if (positionals.length) throw new UsageError('clean takes no arguments; use --prefix to choose which attempts');
+  if (positionals.length) {
+    throw new UsageError('clean takes no arguments; use --prefix to choose which attempts. To compare a branch named clean, run: quorum-diff compare clean …');
+  }
   const prefix = values.prefix ?? 'attempt/';
   const found = findAttempts(cwd, prefix);
-  if (!found.length) {
-    io.stdout.write(`no worktrees on a branch starting with ${prefix}\n`);
+  if (!found.list.length) {
+    io.stdout.write(`nothing to clean: no fanout with prefix ${prefix} is recorded, and no worktree is on a branch starting with it\n`);
     return 0;
   }
   if (!values.yes) {
-    io.stdout.write(`would remove ${found.length} worktree${found.length > 1 ? 's' : ''} and their branches:\n`);
-    for (const a of found) io.stdout.write(`  ${a.branch}  ${a.path}${a.dirty ? '  (has uncommitted work)' : ''}\n`);
-    io.stdout.write('run again with --yes to remove them. Uncommitted work in them is lost.\n');
+    io.stdout.write(`would remove ${found.list.length} attempt${found.list.length > 1 ? 's' : ''} (worktree and branch):\n`);
+    for (const a of found.list) {
+      const flags = [a.missing ? 'folder already gone' : '', a.dirty ? 'has uncommitted work' : '', a.commits ? `has ${a.commits} unmerged commit${a.commits > 1 ? 's' : ''}` : '']
+        .filter(Boolean)
+        .join(', ');
+      io.stdout.write(`  ${a.branch}  ${a.path}${flags ? `  (${flags})` : ''}\n`);
+    }
+    io.stdout.write('run again with --yes to remove them. Uncommitted work and unmerged commits in them are lost.\n');
     return 0;
   }
-  for (const a of clean(cwd, found)) io.stdout.write(`removed ${a.branch}  ${a.path}\n`);
-  return 0;
+  const res = clean(found);
+  for (const a of res.removed) io.stdout.write(`removed ${a.branch}  ${a.path}\n`);
+  for (const b of res.kept) io.stdout.write(`kept branch ${b}: an agent created it, and it may hold its commits\n`);
+  for (const f of res.failed) io.stderr.write(`quorum-diff: could not remove ${f.branch}: ${f.why}\n`);
+  return res.failed.length ? 1 : 0;
 }
 
 export async function main(argv, io = {}) {

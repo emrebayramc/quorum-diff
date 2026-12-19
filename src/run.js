@@ -43,6 +43,7 @@ function hook() {
   };
   process.once('SIGINT', bail(130));
   process.once('SIGTERM', bail(143));
+  process.once('SIGHUP', bail(129));
 }
 
 /**
@@ -100,9 +101,21 @@ export function exec(cmd, cwd, env, timeoutMs, { logFile } = {}) {
     };
     child.on('error', (err) => {
       add(String(err.message));
-      done(null);
+      finish(null);
     });
-    child.on('close', (code) => done(code));
+    // The command is over when its process exits. A background job it left
+    // behind can hold the output pipes open for much longer; give the last
+    // output a moment to arrive, then stop listening.
+    let settled = false;
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      child.stdout.destroy();
+      child.stderr.destroy();
+      done(code);
+    };
+    child.on('exit', (code) => setTimeout(() => finish(code), 150));
+    child.on('close', (code) => finish(code));
   });
 }
 
