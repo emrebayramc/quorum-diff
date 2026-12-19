@@ -1,6 +1,7 @@
 // fanout: give one task to several agents, each in its own worktree.
 // clean:  remove the worktrees and branches a fanout left behind.
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { git, gitTry, GitError, commonDir, listWorktrees } from './git.js';
@@ -23,6 +24,9 @@ const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 // An environment variable has to fit in the space the OS gives a new process.
 const MAX_TASK_BYTES = 64 * 1024;
 const META = '.quorum-diff';
+// Marks a worktree and a branch as made by a fanout, and by which one.
+const MARK = 'quorum-diff';
+const ID = /^\d{8}-\d{6}-[0-9a-f]{6}$/;
 
 /**
  * "claude,codex:2" plus ["mine=cmd"] → [{ name, cmd }], names made unique.
@@ -104,83 +108,127 @@ function homeOf(cwd) {
   return out.split('\n')[0].slice('worktree '.length);
 }
 
-/** Every registered worktree, including ones whose folder is gone. */
-function registered(home) {
-  const out = git(['worktree', 'list', '--porcelain'], { cwd: home });
-  return out.split(/\n\n+/).map((block, index) => {
-    const wt = { path: '', branch: null, main: index === 0 };
-    for (const line of block.split('\n')) {
-      if (line.startsWith('worktree ')) wt.path = line.slice(9);
-      else if (line.startsWith('branch ')) wt.branch = line.slice(7).replace(/^refs\/heads\//, '');
-    }
-    return wt;
-  });
-}
+const quiet = (fn) => {
+  try {
+    return fn();
+  } catch {
+    return null;
+  }
+};
+const rmdirIfEmpty = (dir) => quiet(() => fs.rmdirSync(dir));
+const readText = (file) => quiet(() => fs.readFileSync(file, 'utf8').trim());
 
-// A fanout records what it creates in the repository's git directory, so that
-// clean removes exactly that: nothing a person made, and nothing left behind
-// when an agent switched branches or a folder was deleted by hand.
+// A fanout records what it creates in the repository's git directory, and
+// marks each worktree and branch it makes. clean removes only what is both
+// recorded and still marked: a folder or branch that a person removed and
+// made again under the same name carries no mark, and is left alone.
 const manifestDir = (home) => path.join(commonDir(home), 'quorum-diff');
+
+/** The paths of a run all follow from its folder, its id and the agent names. */
+function layout(m, dir) {
+  const metaDir = path.join(dir, META, m.id);
+  return {
+    ...m,
+    dir,
+    metaDir,
+    taskFile: path.join(metaDir, 'TASK.md'),
+    attempts: m.attempts.map((a) => ({ ...a, path: path.join(dir, a.name), log: path.join(metaDir, `${a.name}.log`) })),
+  };
+}
 
 function readManifests(home) {
   const dir = manifestDir(home);
-  let names = [];
-  try {
-    names = fs.readdirSync(dir).filter((f) => f.endsWith('.json'));
-  } catch {
-    return [];
-  }
   const out = [];
-  for (const f of names.sort()) {
-    try {
-      out.push({ ...JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')), file: path.join(dir, f) });
-    } catch {
-      /* not ours, or damaged: leave it alone */
-    }
+  for (const f of (quiet(() => fs.readdirSync(dir)) || []).sort()) {
+    const m = quiet(() => JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')));
+    // Anything that is not a record of ours, or is damaged, is left alone.
+    const ok =
+      m &&
+      f === `${m.id}.json` &&
+      ID.test(m.id) &&
+      typeof m.prefix === 'string' &&
+      typeof m.dir === 'string' &&
+      path.isAbsolute(m.dir) &&
+      Array.isArray(m.attempts) &&
+      m.attempts.every((a) => a && typeof a.name === 'string' && NAME.test(a.name) && typeof a.branch === 'string');
+    if (!ok) continue;
+    // The repository and its attempts may have been moved together since.
+    const moved = typeof m.relDir === 'string' ? path.resolve(home, m.relDir) : m.dir;
+    out.push({ ...layout(m, !fs.existsSync(m.dir) && fs.existsSync(moved) ? moved : m.dir), file: path.join(dir, f) });
   }
   return out;
 }
 
-const rmdirIfEmpty = (dir) => {
-  try {
-    fs.rmdirSync(dir);
-  } catch {
-    /* not empty, or not there */
+/**
+ * What of an attempt is still provably the fanout's own.
+ * admin:  git's record of the worktree, if it carries our mark
+ * linked: the folder is there and is that worktree
+ * branch: the branch exists and carries our mark
+ */
+function proof(home, m, a) {
+  const base = path.join(commonDir(home), 'worktrees');
+  let admin = null;
+  for (const d of quiet(() => fs.readdirSync(base)) || []) {
+    if (readText(path.join(base, d, MARK)) === `${m.id}/${a.name}`) admin = path.join(base, d);
   }
-};
+  const dotGit = path.join(a.path, '.git');
+  const link = admin && quiet(() => fs.lstatSync(dotGit).isFile()) ? /^gitdir: (.+)$/m.exec(readText(dotGit) || '') : null;
+  // The link is compared by name, so that a repository that was moved still matches.
+  const linked = Boolean(link && path.basename(link[1]) === path.basename(admin));
+  const branch =
+    gitTry(['config', '--get', `branch.${a.branch}.${MARK}`], { cwd: home }) === m.id &&
+    gitTry(['rev-parse', '--verify', '--quiet', `refs/heads/${a.branch}`], { cwd: home }) !== null;
+  return { admin, linked, branch, stale: linked && real(link[1]) !== real(admin) };
+}
 
 /**
  * Undo one fanout: its worktrees, its branches, its logs.
- * @returns {{ removed: { branch: string, path: string }[], failed: { branch: string, why: string }[], kept: string[] }}
+ * @returns {{ removed: { branch: string, path: string }[], failed: { branch: string, why: string }[], kept: string[], left: string[] }}
  */
 function removeRun(home, m) {
-  const res = { removed: [], failed: [], kept: [] };
+  const res = { removed: [], failed: [], kept: [], left: [] };
   const ours = new Set(m.attempts.map((a) => a.branch));
   for (const a of m.attempts) {
     try {
-      const wt = registered(home).find((w) => !w.main && real(w.path) === real(a.path));
-      if (wt) {
+      const p = proof(home, m, a);
+      if (p.linked) {
+        if (p.stale) {
+          // The repository was moved: point the worktree and git at each other again.
+          fs.writeFileSync(path.join(a.path, '.git'), `gitdir: ${p.admin}\n`);
+          fs.writeFileSync(path.join(p.admin, 'gitdir'), path.join(a.path, '.git') + '\n');
+        }
         // An agent may have left the worktree on a branch of its own making.
-        if (wt.branch && !ours.has(wt.branch)) res.kept.push(wt.branch);
-        if (fs.existsSync(a.path)) git(['worktree', 'remove', '--force', a.path], { cwd: home });
+        const on = gitTry(['symbolic-ref', '--quiet', '--short', 'HEAD'], { cwd: a.path });
+        if (on && !ours.has(on)) res.kept.push(on);
+        git(['worktree', 'remove', '--force', a.path], { cwd: home });
+      } else if (p.admin) {
+        // The folder is gone, or is no longer this worktree: forget the
+        // worktree, and leave whatever is at that path now.
+        fs.rmSync(p.admin, { recursive: true, force: true });
+        if (fs.existsSync(a.path)) res.left.push(a.path);
       }
-      git(['worktree', 'prune'], { cwd: home });
-      if (gitTry(['rev-parse', '--verify', '--quiet', `refs/heads/${a.branch}`], { cwd: home })) {
-        git(['branch', '-D', a.branch], { cwd: home });
-      }
-      fs.rmSync(a.log, { force: true });
-      res.removed.push({ branch: a.branch, path: a.path });
+      if (p.branch) git(['branch', '-D', a.branch], { cwd: home });
+      quiet(() => fs.rmSync(a.log, { force: true }));
+      if (p.admin || p.branch) res.removed.push({ branch: a.branch, path: a.path });
     } catch (e) {
-      if (!(e instanceof GitError)) throw e;
+      if (!(e instanceof GitError) && !e.code) throw e;
       res.failed.push({ branch: a.branch, why: e.message });
     }
   }
   if (!res.failed.length) {
-    fs.rmSync(m.taskFile, { force: true });
+    quiet(() => fs.rmSync(m.taskFile, { force: true }));
     rmdirIfEmpty(m.metaDir);
-    rmdirIfEmpty(path.dirname(m.metaDir));
-    if (m.madeDir) rmdirIfEmpty(m.dir);
-    fs.rmSync(m.file, { force: true });
+    // The folders the first fanout into this place had to create go with the last one.
+    const meta = path.dirname(m.metaDir);
+    const made = path.join(meta, 'made');
+    let levels = 0;
+    if ((quiet(() => fs.readdirSync(meta)) || []).join() === 'made') {
+      levels = Number(readText(made)) || 0;
+      quiet(() => fs.rmSync(made, { force: true }));
+    }
+    rmdirIfEmpty(meta);
+    for (let d = m.dir; levels > 0 && !fs.existsSync(meta); levels--, d = path.dirname(d)) rmdirIfEmpty(d);
+    quiet(() => fs.rmSync(m.file, { force: true }));
     rmdirIfEmpty(path.dirname(m.file));
   }
   return res;
@@ -208,14 +256,25 @@ export async function fanout(cwd, o) {
   }
 
   const dir = o.dir ? path.resolve(cwd, o.dir) : path.join(path.dirname(root), `${path.basename(root)}-attempts`);
+  // Two fanouts started in the same second must not share a record.
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
-  let id = stamp;
-  for (let k = 2; fs.existsSync(path.join(dir, META, id)) || fs.existsSync(path.join(manifestDir(home), `${id}.json`)); k++) id = `${stamp}-${k}`;
-  const metaDir = path.join(dir, META, id);
-  const taskFile = path.join(metaDir, 'TASK.md');
-  const plan = o.agents.map((a) => ({ ...a, branch: `${prefix}${a.name}`, path: path.join(dir, a.name), log: path.join(metaDir, `${a.name}.log`) }));
+  const manifest = {
+    ...layout(
+      {
+        id: `${stamp}-${crypto.randomBytes(3).toString('hex')}`,
+        prefix,
+        base: commit,
+        relDir: path.relative(home, dir),
+        attempts: o.agents.map((a) => ({ name: a.name, branch: `${prefix}${a.name}` })),
+      },
+      dir,
+    ),
+  };
+  manifest.file = path.join(manifestDir(home), `${manifest.id}.json`);
+  const plan = manifest.attempts.map((a, i) => ({ ...a, cmd: o.agents[i].cmd }));
 
   // Refuse before creating anything.
+  if (fs.existsSync(dir) && !quiet(() => fs.statSync(dir).isDirectory())) throw new UsageError(`--dir: ${dir} is not a folder`);
   for (const p of plan) {
     if (gitTry(['check-ref-format', '--branch', p.branch], { cwd: home }) === null) {
       throw new UsageError(`${p.branch} is not a valid branch name. Change the agent's name or --prefix.`);
@@ -229,27 +288,28 @@ export async function fanout(cwd, o) {
     log('note: uncommitted changes in this checkout are not part of the base the agents start from');
   }
 
-  const manifest = {
-    file: path.join(manifestDir(home), `${id}.json`),
-    prefix,
-    base: commit,
-    dir,
-    madeDir: !fs.existsSync(dir),
-    metaDir,
-    taskFile,
-    attempts: plan.map((p) => ({ name: p.name, branch: p.branch, path: p.path, log: p.log })),
-  };
   try {
     // The record goes first, so even an interrupted start can be cleaned up.
     fs.mkdirSync(path.dirname(manifest.file), { recursive: true });
-    fs.writeFileSync(manifest.file, JSON.stringify({ ...manifest, file: undefined }, null, 2));
-    fs.mkdirSync(metaDir, { recursive: true });
+    const { file, metaDir, taskFile, ...record } = manifest;
+    fs.writeFileSync(file, JSON.stringify({ ...record, attempts: record.attempts.map((a) => ({ name: a.name, branch: a.branch })) }, null, 2), { flag: 'wx' });
+    // Remember which folders did not exist, so that clean can remove them again.
+    let levels = 0;
+    for (let d = dir; !fs.existsSync(d) && path.dirname(d) !== d; d = path.dirname(d)) levels++;
+    fs.mkdirSync(path.join(dir, META), { recursive: true });
+    if (levels) fs.writeFileSync(path.join(dir, META, 'made'), `${levels}\n`);
+    fs.mkdirSync(metaDir);
     fs.writeFileSync(taskFile, o.task.endsWith('\n') ? o.task : o.task + '\n');
-    for (const p of plan) git(['worktree', 'add', '--quiet', '-b', p.branch, p.path, commit], { cwd: home });
+    for (const p of plan) {
+      git(['worktree', 'add', '--quiet', '-b', p.branch, p.path, commit], { cwd: home });
+      git(['config', `branch.${p.branch}.${MARK}`, manifest.id], { cwd: home });
+      fs.writeFileSync(path.join(git(['rev-parse', '--absolute-git-dir'], { cwd: p.path }), MARK), `${manifest.id}/${p.name}\n`);
+    }
   } catch (e) {
-    removeRun(home, manifest);
-    if (e instanceof GitError) throw new UsageError(`could not create the attempts, nothing was left behind: ${e.message}`);
-    throw e;
+    if (!(e instanceof GitError) && !e.code) throw e;
+    const undo = removeRun(home, manifest);
+    const state = undo.failed.length ? 'run "quorum-diff clean --yes" to remove what was started' : 'nothing was left behind';
+    throw new UsageError(`could not create the attempts, ${state}: ${e.message}`);
   }
 
   log(`started ${plan.length} agent${plan.length > 1 ? 's' : ''} from ${commit.slice(0, 7)} in ${dir}`);
@@ -259,7 +319,7 @@ export async function fanout(cwd, o) {
       const res = await exec(
         p.cmd,
         p.path,
-        { QUORUM_TASK: o.task, QUORUM_TASK_FILE: taskFile, QUORUM_ATTEMPT: p.name },
+        { QUORUM_TASK: o.task, QUORUM_TASK_FILE: manifest.taskFile, QUORUM_ATTEMPT: p.name },
         o.timeoutMs ?? 30 * 60_000,
         { logFile: p.log },
       );
@@ -274,11 +334,11 @@ export async function fanout(cwd, o) {
       return { name: p.name, path: p.path, branch: p.branch, log: p.log, ok: res.ok, code: res.code, ms: res.ms, timedOut: res.timedOut, changed: changed + ahead };
     }),
   );
-  return { dir, base: commit, logs: metaDir, attempts };
+  return { dir, base: commit, logs: manifest.metaDir, attempts };
 }
 
 /**
- * What clean would remove for a prefix: the attempts of every recorded fanout
+ * What clean would remove for a prefix: what is left of every recorded fanout
  * with that prefix, plus worktrees someone made by hand on a branch that
  * starts with it.
  */
@@ -286,8 +346,7 @@ export function findAttempts(cwd, prefix = 'attempt/') {
   if (!prefix) throw new UsageError('--prefix: must not be empty');
   const home = homeOf(cwd);
   const mainHead = gitTry(['rev-parse', '--verify', '--quiet', 'HEAD'], { cwd: home });
-  const describe = (branch, dir) => {
-    const there = fs.existsSync(dir);
+  const describe = (branch, dir, there) => {
     const tip =
       (there && gitTry(['rev-parse', '--verify', '--quiet', 'HEAD'], { cwd: dir })) ||
       gitTry(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], { cwd: home });
@@ -300,24 +359,28 @@ export function findAttempts(cwd, prefix = 'attempt/') {
     };
   };
   const runs = readManifests(home).filter((m) => m.prefix === prefix);
-  const covered = new Set(runs.flatMap((m) => m.attempts.map((a) => real(a.path))));
+  const list = [];
+  const covered = new Set();
+  let records = 0; // fanouts of which only the record and logs are left
+  for (const m of runs) {
+    const before = list.length;
+    for (const a of m.attempts) {
+      const p = proof(home, m, a);
+      if (p.linked) covered.add(real(a.path));
+      if (p.admin || p.branch) list.push(describe(a.branch, a.path, p.linked));
+    }
+    if (list.length === before) records++;
+  }
   const loose = listWorktrees(home).filter((w) => !w.main && w.branch && w.branch.startsWith(prefix) && !covered.has(real(w.path)));
-  return {
-    home,
-    runs,
-    loose,
-    list: [...runs.flatMap((m) => m.attempts.map((a) => describe(a.branch, a.path))), ...loose.map((w) => describe(w.branch, w.path))],
-  };
+  return { home, runs, loose, records, list: [...list, ...loose.map((w) => describe(w.branch, w.path, true))] };
 }
 
 /** Remove what findAttempts found. Uncommitted work and unmerged commits in them are lost. */
 export function clean(found) {
-  const res = { removed: [], failed: [], kept: [] };
+  const res = { removed: [], failed: [], kept: [], left: [] };
   for (const m of found.runs) {
     const r = removeRun(found.home, m);
-    res.removed.push(...r.removed);
-    res.failed.push(...r.failed);
-    res.kept.push(...r.kept);
+    for (const k of Object.keys(res)) res[k].push(...r[k]);
   }
   // Made by hand: the worktree and its branch go, the folder around it stays.
   for (const w of found.loose) {
@@ -330,6 +393,5 @@ export function clean(found) {
       res.failed.push({ branch: w.branch, why: e.message });
     }
   }
-  gitTry(['worktree', 'prune'], { cwd: found.home });
   return res;
 }

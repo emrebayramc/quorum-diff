@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { GitError, gitTry } from './git.js';
+import { GitError, gitTry, listWorktrees } from './git.js';
 import { UsageError, resolveAttempts, resolveBase, collect } from './collect.js';
 import { KINDS } from './analyze.js';
 import { score, suggest } from './score.js';
@@ -244,6 +244,8 @@ function viewOptions(cwd, values) {
     if (!values.force && gitTry(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], { cwd })) {
       throw new UsageError(`--consensus-branch: branch ${branch} already exists. Pass --force to replace it.`);
     }
+    const used = (gitTry(['rev-parse', '--git-dir'], { cwd }) ? listWorktrees(cwd) : []).find((w) => w.branch === branch);
+    if (used) throw new UsageError(`--consensus-branch: ${branch} is checked out in ${used.path}, and git will not replace a branch that is in use`);
   }
   return {
     format,
@@ -331,6 +333,9 @@ async function fanoutCommand(argv, cwd, io) {
   if (!task.trim()) throw new UsageError('fanout: no task given. Usage: quorum-diff fanout --agents <list> "<task>"');
 
   const agents = parseAgents(values.agents, values.agent);
+  if (agents.some((a) => `${values.prefix ?? 'attempt/'}${a.name}` === values['consensus-branch'])) {
+    throw new UsageError(`--consensus-branch: ${values['consensus-branch']} is the branch of an attempt`);
+  }
   if (agents.length < 2 && !values['no-compare']) {
     throw new UsageError('fanout: one agent leaves nothing to compare. Name two or more, repeat one with name:3, or pass --no-compare.');
   }
@@ -369,11 +374,17 @@ function cleanCommand(argv, cwd, io) {
   }
   const prefix = values.prefix ?? 'attempt/';
   const found = findAttempts(cwd, prefix);
-  if (!found.list.length) {
+  const logs = found.records ? `the logs of ${found.records} fanout${found.records > 1 ? 's' : ''} whose attempts are already gone` : '';
+  if (!found.list.length && !logs) {
     io.stdout.write(`nothing to clean: no fanout with prefix ${prefix} is recorded, and no worktree is on a branch starting with it\n`);
     return 0;
   }
   if (!values.yes) {
+    if (!found.list.length) {
+      io.stdout.write(`would remove ${logs}. Run again with --yes.\n`);
+      return 0;
+    }
+    if (logs) io.stdout.write(`would remove ${logs}, and\n`);
     io.stdout.write(`would remove ${found.list.length} attempt${found.list.length > 1 ? 's' : ''} (worktree and branch):\n`);
     for (const a of found.list) {
       const flags = [a.missing ? 'folder already gone' : '', a.dirty ? 'has uncommitted work' : '', a.commits ? `has ${a.commits} unmerged commit${a.commits > 1 ? 's' : ''}` : '']
@@ -387,6 +398,8 @@ function cleanCommand(argv, cwd, io) {
   const res = clean(found);
   for (const a of res.removed) io.stdout.write(`removed ${a.branch}  ${a.path}\n`);
   for (const b of res.kept) io.stdout.write(`kept branch ${b}: an agent created it, and it may hold its commits\n`);
+  for (const d of res.left) io.stdout.write(`left ${d}: it is no longer a worktree of this repository. Remove it by hand if you do not need it.\n`);
+  if (logs) io.stdout.write(`removed ${logs}\n`);
   for (const f of res.failed) io.stderr.write(`quorum-diff: could not remove ${f.branch}: ${f.why}\n`);
   return res.failed.length ? 1 : 0;
 }

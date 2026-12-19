@@ -564,6 +564,13 @@ test('second review: binary renames, new-file modes, path conflicts, duplicates,
   attempt('near/c', withLine(20));
   attempt('near/d', withLine(22));
   assert.deepEqual(kinds(await json('near/*')), { 'n.txt': ['solo lines', 'majority lines'] });
+  // Closeness is not passed along: the same line in four blocks in a row is not one change.
+  for (const [i, at] of [2, 4, 6, 8].entries()) attempt(`chain/${i}`, withLine(at));
+  const chain = await json('chain/*');
+  assert.equal(chain.files[0].regions.some((r) => r.kind === 'unanimous' || r.kind === 'majority'), false);
+  assert.equal(chain.files[0].regions.length, 2);
+  assert.equal((await run(dir, 'chain/*', '--consensus-branch', 'chain-agreed')).code, 0);
+  assert.equal(sh(dir, 'rev-parse', 'chain-agreed^{tree}'), sh(dir, 'rev-parse', 'main^{tree}'));
 
   // An idle attempt that passes the check is not what makes the pick "the only one".
   attempt('idle/a', () => write(dir, 'a.txt', edit({ two: 'A' })));
@@ -584,11 +591,16 @@ test('second review: binary renames, new-file modes, path conflicts, duplicates,
 });
 
 test('a check is over when its command exits, even if it left a job running', async (t) => {
-  const { dir } = repo(t);
+  const { dir, root } = repo(t);
   branch(dir, 'x', { 'a.txt': edit({ two: 'X' }) });
   branch(dir, 'y', { 'a.txt': edit({ two: 'Y' }) });
   const started = Date.now();
   const res = await run(dir, 'x', 'y', '--run', '(sleep 6 &); true', '--timeout', '4', '--parallel', '--stat');
   assert.ok(Date.now() - started < 3500, 'did not wait for the background job');
   assert.match(res.err, /A x: pass/);
+  // What a check leaves running is stopped: its checkout is about to go away.
+  const marker = path.join(root, 'job-survived');
+  await run(dir, 'x', 'y', '--run', `(sleep 1; touch '${marker}') & true`, '--stat');
+  await new Promise((r) => setTimeout(r, 1600));
+  assert.equal(fs.existsSync(marker), false);
 });

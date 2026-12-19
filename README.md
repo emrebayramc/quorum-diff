@@ -190,7 +190,7 @@ Wrong options, an invalid name or a branch that already exists stop `fanout` bef
 
 When you are done, `quorum-diff clean` lists what it would remove and `quorum-diff clean --yes` removes it. Uncommitted work and unmerged commits in the attempts are lost, so merge or cherry-pick what you want first; the list marks the attempts that have either.
 
-`fanout` records what it creates inside the repository's `.git` folder, and `clean` removes exactly that: the worktrees, their branches and the logs, also when an agent switched branches or you deleted the folder by hand. Files that were already in the attempts folder stay. Worktrees you made yourself on a branch that starts with the prefix are removed too, with their branch and nothing else; branches without a worktree are never touched.
+`fanout` records what it creates inside the repository's `.git` folder and marks each worktree and branch it makes. `clean` removes only what is both recorded and still marked: the worktrees, their branches and the logs, also when an agent switched branches, you deleted the folder by hand, or the repository was renamed. A folder or branch that you removed and made again under the same name carries no mark and is left alone. Files that were already in the attempts folder stay, and a folder that is no longer a worktree is left with a note. Worktrees you made yourself on a branch that starts with the prefix are removed too, with their branch and nothing else; branches without a worktree are never touched.
 
 ## Recipes
 

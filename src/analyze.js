@@ -195,19 +195,23 @@ function absorbMoved(regions, key, n) {
       else bySig.set(sig, [{ r, v }]);
     }
   }
-  // Places that are close to each other form a group; each group folds on its own.
+  // A group is one place and the places close to it. Closeness is measured
+  // from that one place, never passed along from neighbour to neighbour: the
+  // same line added to four blocks in a row is not one change.
   const groups = [];
   for (const all of bySig.values()) {
-    let last = null;
-    for (const it of [...all].sort((p, q) => p.r.start - q.r.start)) {
-      if (last && gap(last[last.length - 1].r, it.r) <= MAX_MOVED_GAP) last.push(it);
-      else groups.push((last = [it]));
+    let rest = [...all].sort((p, q) => p.r.start - q.r.start);
+    while (rest.length) {
+      const host = [...rest].sort((p, q) => q.v.attempts.length - p.v.attempts.length)[0];
+      const near = rest.filter((it) => it !== host && gap(host.r, it.r) <= MAX_MOVED_GAP);
+      groups.push([host, ...near]);
+      rest = rest.filter((it) => it !== host && !near.includes(it));
     }
   }
   const absorbed = [];
   for (const list of groups) {
     if (list.length < 2) continue;
-    const host = [...list].sort((p, q) => q.v.attempts.length - p.v.attempts.length)[0];
+    const host = list[0];
     if (absorbed.includes(host.r)) continue;
     let changed = false;
     for (const other of list) {

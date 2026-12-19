@@ -64,7 +64,7 @@ function hook() {
  * @param {number} timeoutMs
  * @param {{ logFile?: string }} [opts] logFile: append all output to this file
  */
-export function exec(cmd, cwd, env, timeoutMs, { logFile } = {}) {
+export function exec(cmd, cwd, env, timeoutMs, { logFile, reap = false } = {}) {
   hook();
   return new Promise((resolve) => {
     const started = Date.now();
@@ -110,6 +110,8 @@ export function exec(cmd, cwd, env, timeoutMs, { logFile } = {}) {
     const finish = (code) => {
       if (settled) return;
       settled = true;
+      // Jobs a check left running would outlive the checkout they run in.
+      if (reap && child.pid) stop(child);
       child.stdout.destroy();
       child.stderr.destroy();
       done(code);
@@ -150,7 +152,7 @@ export async function runChecks(cwd, attempts, cmd, { parallel = false, timeoutM
     };
     cleanups.add(undo);
     try {
-      const res = await exec(cmd, dir, { QUORUM_ATTEMPT: a.name, QUORUM_ATTEMPT_ID: a.id }, timeoutMs);
+      const res = await exec(cmd, dir, { QUORUM_ATTEMPT: a.name, QUORUM_ATTEMPT_ID: a.id }, timeoutMs, { reap: true });
       const check = { ...res, temp: Boolean(temp) };
       onDone?.(a, check);
       return check;

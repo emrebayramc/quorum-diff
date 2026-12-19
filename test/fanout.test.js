@@ -254,3 +254,121 @@ test('clean removes what fanout made, and only that', async (t) => {
   assert.equal((await run(dir, 'clean', '--prefix', '')).code, 2);
   assert.match((await run(dir, 'clean', 'fix')).err, /quorum-diff compare clean/);
 });
+
+test('third review: clean never removes what a person made again under the same name', async (t) => {
+  const { dir, out } = repo(t);
+  const two = ['--agent', `x=${WRITER}`, '--agent', `y=${WRITER}`, '--no-compare', 'task'];
+
+  // The attempts were removed by hand, and the folder is now someone's own worktree.
+  assert.equal((await run(dir, 'fanout', '--dir', out, ...two)).code, 0);
+  for (const n of ['x', 'y']) sh(dir, 'worktree', 'remove', '--force', path.join(out, n));
+  sh(dir, 'branch', '-D', 'attempt/x', 'attempt/y');
+  sh(dir, 'worktree', 'add', '-q', '-b', 'feature/real', path.join(out, 'x'));
+  fs.writeFileSync(path.join(out, 'x', 'work.txt'), 'important\n');
+  assert.match((await run(dir, 'clean')).out, /would remove the logs of 1 fanout/);
+  const a = await run(dir, 'clean', '--yes');
+  assert.equal(a.code, 0, a.err);
+  assert.doesNotMatch(a.out, /attempt\/x|feature/);
+  assert.equal(fs.readFileSync(path.join(out, 'x', 'work.txt'), 'utf8'), 'important\n');
+  assert.deepEqual(branches(dir), ['feature/real']);
+  assert.equal(fs.existsSync(path.join(dir, '.git', 'quorum-diff')), false, 'the stale record is gone');
+  sh(dir, 'worktree', 'remove', '--force', path.join(out, 'x'));
+  sh(dir, 'branch', '-D', 'feature/real');
+
+  // The branch was deleted and made again for real work.
+  assert.equal((await run(dir, 'fanout', '--dir', out, '--prefix', 'try/', ...two)).code, 0);
+  fs.rmSync(out, { recursive: true, force: true });
+  sh(dir, 'worktree', 'prune');
+  sh(dir, 'branch', '-D', 'try/x', 'try/y');
+  sh(dir, 'checkout', '-q', '-b', 'try/x');
+  sh(dir, 'commit', '-q', '--allow-empty', '-m', 'real work');
+  sh(dir, 'checkout', '-q', 'main');
+  assert.equal((await run(dir, 'clean', '--prefix', 'try/', '--yes')).code, 0);
+  assert.deepEqual(branches(dir), ['try/x']);
+  sh(dir, 'branch', '-D', 'try/x');
+
+  // A worktree of the user's whose folder is away for a moment keeps its registration.
+  const mine = path.join(path.dirname(dir), 'mine');
+  sh(dir, 'worktree', 'add', '-q', '-b', 'mine', mine);
+  fs.writeFileSync(path.join(mine, 'staged.txt'), 's\n');
+  sh(mine, 'add', 'staged.txt');
+  fs.renameSync(mine, mine + '.away');
+  assert.equal((await run(dir, 'fanout', '--dir', out, ...two)).code, 0);
+  assert.equal((await run(dir, 'clean', '--yes')).code, 0);
+  fs.renameSync(mine + '.away', mine);
+  assert.match(sh(mine, 'status', '--porcelain'), /^A {2}staged\.txt/);
+  sh(dir, 'worktree', 'remove', '--force', mine);
+  sh(dir, 'branch', '-D', 'mine');
+  assertClean(dir, out);
+
+  // A record that is not ours, or damaged, is ignored.
+  fs.mkdirSync(path.join(dir, '.git', 'quorum-diff'));
+  fs.writeFileSync(path.join(dir, '.git', 'quorum-diff', 'zz.json'), '{"prefix":"attempt/"}');
+  const odd = await run(dir, 'clean', '--yes');
+  assert.equal(odd.code, 0, odd.err);
+  assert.match(odd.out, /nothing to clean/);
+});
+
+test('third review: fanouts do not mix, and clean copes with moved and broken attempts', async (t) => {
+  const { dir, root, out } = repo(t);
+  const reader = `node -e "const fs=require('fs');fs.writeFileSync('got.txt',fs.readFileSync(process.env.QUORUM_TASK_FILE))"`;
+
+  // Two fanouts started together each keep their own task, record and logs.
+  const [one, two] = await Promise.all([
+    run(dir, 'fanout', '--dir', out, '--prefix', 'a/', '--agent', `x=${reader}`, '--agent', `y=${reader}`, '--no-compare', 'TASK ONE'),
+    run(dir, 'fanout', '--dir', out, '--prefix', 'b/', '--agent', `p=${reader}`, '--agent', `q=${reader}`, '--no-compare', 'TASK TWO'),
+  ]);
+  assert.equal(one.code, 0, one.err);
+  assert.equal(two.code, 0, two.err);
+  const got = (n) => fs.readFileSync(path.join(out, n, 'got.txt'), 'utf8').trim();
+  assert.deepEqual(['x', 'y', 'p', 'q'].map(got), ['TASK ONE', 'TASK ONE', 'TASK TWO', 'TASK TWO']);
+  assert.equal(fs.readdirSync(path.join(dir, '.git', 'quorum-diff')).length, 2);
+  // The folder the first one made goes when the last one is cleaned.
+  assert.equal((await run(dir, 'clean', '--prefix', 'a/', '--yes')).code, 0);
+  assert.equal(fs.existsSync(out), true);
+  assert.equal((await run(dir, 'clean', '--prefix', 'b/', '--yes')).code, 0);
+  assertClean(dir, out);
+
+  // Every folder a deep --dir needed is removed again; one that cannot be made is a plain error.
+  const deep = path.join(root, 'deep', 'er', 'dir');
+  assert.equal((await run(dir, 'fanout', '--dir', deep, '--agent', `x=${WRITER}`, '--agent', `y=${WRITER}`, '--no-compare', 't')).code, 0);
+  assert.equal((await run(dir, 'clean', '--yes')).code, 0);
+  assertClean(dir, path.join(root, 'deep'));
+  fs.writeFileSync(path.join(root, 'afile'), 'f\n');
+  for (const bad of [path.join(root, 'afile'), path.join(root, 'afile', 'sub')]) {
+    const res = await run(dir, 'fanout', '--dir', bad, '--agent', 'x=true', '--agent', 'y=true', '--no-compare', 't');
+    assert.equal(res.code, 2, res.err);
+    assert.doesNotMatch(res.err, /\n\s+at /, 'no stack trace');
+    assertClean(dir);
+  }
+  assert.equal(fs.readFileSync(path.join(root, 'afile'), 'utf8'), 'f\n');
+
+  // The consensus branch cannot be an attempt's branch or a branch that is in use.
+  for (const args of [['--consensus-branch', 'attempt/x'], ['--consensus-branch', 'main', '--force']]) {
+    const res = await run(dir, 'fanout', '--dir', out, '--agent', `x=${WRITER}`, '--agent', `y=${WRITER}`, ...args, 't');
+    assert.equal(res.code, 2, args.join(' '));
+    assert.doesNotMatch(res.err, /started/);
+    assertClean(dir, out);
+  }
+
+  // An agent that deletes its worktree's .git file: the folder is left, and said to be.
+  const broke = await run(dir, 'fanout', '--dir', out, '--agent', 'z=rm -f .git; echo z >> a.txt', '--agent', `y=${WRITER}`, '--no-compare', 't');
+  assert.equal(broke.code, 0, broke.err);
+  const first = await run(dir, 'clean', '--yes');
+  assert.equal(first.code, 0, first.err);
+  assert.match(first.out, /left .*attempts\/z: it is no longer a worktree/);
+  assert.equal(fs.existsSync(path.join(out, 'z', 'a.txt')), true);
+  assert.equal(worktrees(dir), 0);
+  assert.deepEqual(branches(dir), []);
+  assert.match((await run(dir, 'clean', '--yes')).out, /nothing to clean/);
+  fs.rmSync(out, { recursive: true, force: true });
+
+  // The repository was renamed after the fanout.
+  assert.equal((await run(dir, 'fanout', '--dir', out, '--agent', `x=${WRITER}`, '--agent', `y=${WRITER}`, '--no-compare', 't')).code, 0);
+  const moved = path.join(root, 'renamed');
+  fs.renameSync(dir, moved);
+  const after = await run(moved, 'clean', '--yes');
+  assert.equal(after.code, 0, after.err);
+  assert.equal(after.out.match(/^removed /gm).length, 2);
+  assertClean(moved, out);
+});
