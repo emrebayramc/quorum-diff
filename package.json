@@ -1,0 +1,42 @@
+{
+  "name": "quorum-diff",
+  "version": "0.1.0",
+  "description": "N-way diff for parallel coding-agent attempts: see where they agree, where one went alone, and where they disagree.",
+  "type": "module",
+  "bin": {
+    "quorum-diff": "bin/quorum-diff.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test",
+    "demo": "bash examples/demo.sh"
+  },
+  "engines": {
+    "node": ">=18.3"
+  },
+  "keywords": [
+    "git",
+    "diff",
+    "worktree",
+    "ai-agents",
+    "coding-agents",
+    "claude-code",
+    "codex",
+    "code-review",
+    "cli"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/emrebayramc/quorum-diff.git"
+  },
+  "bugs": {
+    "url": "https://github.com/emrebayramc/quorum-diff/issues"
+  },
+  "homepage": "https://github.com/emrebayramc/quorum-diff#readme",
+  "license": "MIT"
+}
