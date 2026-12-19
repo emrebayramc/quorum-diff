@@ -1,7 +1,7 @@
 // Markdown report: for a PR comment, or to hand to an agent acting as judge.
 
 import { pct } from '../score.js';
-import { ORDER, KIND_HINT, ids, names, where, sides, variantView, variantNote, fileSummary, checkText } from './common.js';
+import { ORDER, KIND_HINT, ids, names, where, sides, variantView, variantNote, variantTags, fileSummary, checkText } from './common.js';
 
 const esc = (s) => String(s).replace(/\|/g, '\\|');
 
@@ -91,6 +91,7 @@ export function renderMarkdown(model, opts = {}) {
         const { rows, against } = variantView(region, v, vi, opts.key);
         out.push(`**${ids(model, v.attempts)}** (${names(model, v.attempts)})${against ? `, shown against ${ids(model, against)}` : ''}`);
         out.push('');
+        for (const tag of variantTags(model, v)) out.push(`_${tag}_`, '');
         const note = variantNote(v);
         if (note && (v.deleted || v.lines === null || rows.length === 0)) {
           out.push(`_${note}_`);

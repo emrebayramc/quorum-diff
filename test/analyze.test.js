@@ -149,3 +149,63 @@ test('suggest prefers passing attempts and reports ties', () => {
   assert.equal(suggest(scores, [{ ok: false }, { ok: false }, { ok: false }]).pick, null);
   assert.equal(suggest({ attempts: [mk(0.5), mk(0.5)] }, null).pick, null);
 });
+
+test('versions that differ only in blank lines are one version', () => {
+  const a = ['one', 'two', 'return early;', 'three', 'four', 'five'];
+  const b = ['one', 'two', '', 'return early;', 'three', 'four', 'five'];
+  const { regions } = analyzeLines(base, [a, a, b]);
+  assert.deepEqual(kinds(regions), ['unanimous']);
+  const [v] = regions[0].variants;
+  assert.deepEqual(v.attempts, [0, 1, 2]);
+  assert.equal(v.cosmetic, true);
+  assert.deepEqual(v.lines, ['return early;'], 'the text most attempts wrote is the one kept');
+  assert.deepEqual(v.alts, [{ attempts: [2], lines: ['', 'return early;'] }]);
+
+  const strict = analyzeLines(base, [a, a, b], undefined, { strict: true });
+  assert.deepEqual(kinds(strict.regions), ['majority']);
+  assert.equal(strict.regions[0].variants.length, 2);
+});
+
+test('the same lines inserted at different places count as one change', () => {
+  const line = "  stat: { type: 'boolean' },";
+  const a = ['one', line, 'two', 'three', 'four', 'five'];
+  const b = ['one', 'two', 'three', line, 'four', 'five'];
+  const { regions, absorbed } = analyzeLines(base, [a, a, b]);
+  assert.deepEqual(kinds(regions), ['unanimous']);
+  assert.equal(regions[0].start, 1);
+  assert.deepEqual(regions[0].variants[0].attempts, [0, 1]);
+  assert.deepEqual(regions[0].variants[0].elsewhere, [{ attempts: [2], line: 4 }]);
+  assert.deepEqual(regions[0].untouched, []);
+  assert.equal(absorbed.length, 1);
+  assert.deepEqual(absorbed[0].variants[0].attempts, [2]);
+
+  const strict = analyzeLines(base, [a, a, b], undefined, { strict: true });
+  assert.deepEqual(kinds(strict.regions), ['majority', 'solo']);
+});
+
+test('short lines inserted in different places stay separate changes', () => {
+  const a = ['one', '}', 'two', 'three', 'four', 'five'];
+  const b = ['one', 'two', 'three', '}', 'four', 'five'];
+  const { regions, absorbed } = analyzeLines(base, [a, b]);
+  assert.deepEqual(kinds(regions), ['solo', 'solo']);
+  assert.equal(absorbed.length, 0);
+});
+
+test('an insertion is not folded into a region where its author did something else', () => {
+  const line = 'export const FEATURE_FLAG = true;';
+  const a = ['one', line, 'two', 'three', 'four', 'five'];
+  const b = ['one', 'TWO', 'three', line, 'four', 'five']; // b touches the host region too
+  const { regions, absorbed } = analyzeLines(base, [a, b]);
+  assert.equal(absorbed.length, 0);
+  assert.deepEqual(kinds(regions), ['contested', 'solo']);
+});
+
+test('agreement counts regions, not lines', () => {
+  const long = Array.from({ length: 40 }, (_, i) => `a${i}`);
+  const a = ['one', 'TWO', 'three', 'four', 'five', ...long];
+  const b = ['one', 'TWO', 'three', 'four', 'five', ...long.map((s) => s + '!')];
+  const b0 = { mode: '100644', sha: 'base', lines: base };
+  const file = analyzeEntry({ path: 'f.js', base: b0, sides: [side(a), side(b)] });
+  assert.deepEqual(kinds(file.regions), ['unanimous', 'contested']);
+  assert.equal(score([file], 2).matrix[0][1], 0.5);
+});

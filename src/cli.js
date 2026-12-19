@@ -39,6 +39,9 @@ Options
       --all                  print unanimous regions in full
       --max-lines <n>        lines shown per version (default 30, 0 = no limit)
   -w, --ignore-whitespace    ignore whitespace when comparing lines
+      --strict               compare exactly: by default, versions that differ
+                             only in blank lines, or that insert the same lines
+                             at different places, count as the same change
       --consensus-branch <name>
                              create a branch with only the agreed changes
       --threshold <level>    majority (default) or unanimous, for the branch
@@ -85,6 +88,7 @@ function parse(argv) {
       all: { type: 'boolean' },
       'max-lines': { type: 'string' },
       'ignore-whitespace': { type: 'boolean', short: 'w' },
+      strict: { type: 'boolean' },
       'consensus-branch': { type: 'string' },
       threshold: { type: 'string' },
       force: { type: 'boolean' },
@@ -109,7 +113,7 @@ export async function build(cwd, specs, o = {}) {
   const key = o.ignoreWhitespace ? (s) => s.replace(/\s+/g, '') : (s) => s;
   const attempts = resolveAttempts(cwd, specs, { worktrees: o.worktrees });
   const base = resolveBase(cwd, attempts, o.base);
-  const files = collect(cwd, base, attempts, { pathspecs: o.pathspecs, key });
+  const files = collect(cwd, base, attempts, { pathspecs: o.pathspecs, key, strict: o.strict });
   const scores = score(files, attempts.length);
   const model = { base, attempts, files, scores, checks: null, suggestion: null, key };
   if (o.run) {
@@ -161,6 +165,8 @@ export function toJSON(model) {
           lines: v.lines,
           deleted: v.deleted,
           blob: v.blob,
+          blankLinesDiffer: v.cosmetic,
+          elsewhere: v.elsewhere && v.elsewhere.map((e) => ({ attempts: e.attempts.map((i) => model.attempts[i].id), line: e.line })),
         })),
         untouched: r.untouched.map((i) => model.attempts[i].id),
         skeleton: r.skeleton,
@@ -203,6 +209,7 @@ export async function main(argv, io = {}) {
       worktrees: values.worktrees,
       pathspecs,
       ignoreWhitespace: values['ignore-whitespace'],
+      strict: values.strict,
       run: values.run,
       parallel: values.parallel,
       timeoutMs: number(values.timeout, '--timeout', 600) * 1000,

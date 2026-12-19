@@ -10,6 +10,7 @@ import {
   sides,
   variantView,
   variantNote,
+  variantTags,
   fileSummary,
   statusCell,
   checkText,
@@ -130,6 +131,7 @@ export function renderText(model, opts = {}) {
         const { rows, against } = variantView(region, v, vi, opts.key);
         const versus = against ? c.dim(`  · shown against ${ids(model, against)}`) : '';
         out.push(`  ${vi === 0 ? '┌' : '├'} ${c.bold(ids(model, v.attempts))} ${c.dim(names(model, v.attempts))}${versus}`);
+        for (const tag of variantTags(model, v)) out.push(`  │ ${c.dim(`(${tag})`)}`);
         const note = variantNote(v);
         if (note && (v.deleted || v.lines === null || rows.length === 0)) out.push(`  │ ${c.dim(note)}`);
         if (!v.deleted) {

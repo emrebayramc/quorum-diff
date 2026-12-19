@@ -3,7 +3,7 @@
 //
 // This module is pure. It knows nothing about git.
 
-import { diffLines, commonLines } from './diff.js';
+import { diffLines, diffRows, commonLines } from './diff.js';
 
 /**
  * Kinds, from "skim it" to "look here":
@@ -33,6 +33,9 @@ export function classify(sizes, n) {
  * @property {string[] | null} lines resulting text of the region (null: opaque)
  * @property {boolean} [deleted] the file was deleted
  * @property {string} [blob] short blob id for opaque variants
+ * @property {boolean} [cosmetic] members differ from each other in blank lines only
+ * @property {{ attempts: number[], lines: string[] }[]} [alts] the other exact texts in a cosmetic group
+ * @property {{ attempts: number[], line: number }[]} [elsewhere] attempts that inserted the same lines at another place
  *
  * @typedef {object} Region
  * @property {string} kind
@@ -51,9 +54,10 @@ export function classify(sizes, n) {
  * @param {string[]} base
  * @param {(string[] | null)[]} versions null means "did not change the file"
  * @param {(s: string) => string} key
- * @returns {{ regions: Region[], edits: import('./diff.js').Edit[][] }}
+ * @param {{ strict?: boolean }} [opts] strict: compare exactly, see loosen()
+ * @returns {{ regions: Region[], absorbed: Region[], edits: import('./diff.js').Edit[][] }}
  */
-export function analyzeLines(base, versions, key = (s) => s) {
+export function analyzeLines(base, versions, key = (s) => s, { strict = false } = {}) {
   const n = versions.length;
   const edits = versions.map((v) => (v ? diffLines(base, v, key) : []));
 
@@ -103,21 +107,108 @@ export function analyzeLines(base, versions, key = (s) => s) {
       if (g) g.attempts.push(i);
       else groups.set(sig, { attempts: [i], lines });
     }
-    const variants = [...groups.values()].sort(
-      (p, q) => q.attempts.length - p.attempts.length || p.attempts[0] - q.attempts[0],
-    );
-    return {
-      kind: classify(variants.map((v) => v.attempts.length), n),
-      start: c.lo,
-      end: c.hi,
-      base: base.slice(c.lo, c.hi),
-      variants,
-      untouched,
-      pos,
-    };
+    const variants = strict ? [...groups.values()] : mergeBlank([...groups.values()], key);
+    return rank({ kind: '', start: c.lo, end: c.hi, base: base.slice(c.lo, c.hi), variants, untouched, pos }, n);
   });
 
-  return { regions, edits };
+  if (strict) return { regions, absorbed: [], edits };
+  const absorbed = absorbMoved(regions, key, n);
+  return { regions: regions.filter((r) => !absorbed.includes(r)), absorbed, edits };
+}
+
+/** Every attempt behind a version: those with this text here, plus those who put the same lines elsewhere. */
+export function supporters(variant) {
+  if (!variant.elsewhere) return variant.attempts;
+  return [...variant.attempts, ...variant.elsewhere.flatMap((e) => e.attempts)].sort((a, b) => a - b);
+}
+
+/** Order a region's versions by support and set its kind. */
+function rank(region, n) {
+  const size = (v) => supporters(v).length;
+  region.variants.sort((p, q) => size(q) - size(p) || p.attempts[0] - q.attempts[0]);
+  region.kind = classify(region.variants.map(size), n);
+  return region;
+}
+
+const blank = (s) => s.trim() === '';
+
+/**
+ * Versions that differ only in blank lines are one version. The text shown
+ * (and used for a consensus branch) is the one most attempts wrote exactly.
+ */
+function mergeBlank(groups, key) {
+  if (groups.length < 2) return groups;
+  const loose = new Map();
+  for (const g of groups) {
+    const sig = g.lines.filter((s) => !blank(s)).map(key).join('\n');
+    const list = loose.get(sig);
+    if (list) list.push(g);
+    else loose.set(sig, [g]);
+  }
+  return [...loose.values()].map((list) => {
+    if (list.length === 1) return list[0];
+    list.sort((p, q) => q.attempts.length - p.attempts.length || p.attempts[0] - q.attempts[0]);
+    return {
+      attempts: list.flatMap((g) => g.attempts).sort((a, b) => a - b),
+      lines: list[0].lines,
+      cosmetic: true,
+      alts: list.slice(1),
+    };
+  });
+}
+
+// Short lines such as "}" or "break;" turn up in unrelated places. Only treat
+// an insertion as "the same lines somewhere else" when it has some substance.
+const MIN_MOVED_CHARS = 12;
+
+/** The non-blank lines a version adds, if adding is all it does. */
+function insertedSignature(region, variant, key) {
+  const added = [];
+  for (const row of diffRows(region.base, variant.lines, key)) {
+    if (blank(row.s)) continue;
+    if (row.t === '-') return null;
+    if (row.t === '+') added.push(key(row.s.trim()));
+  }
+  const sig = added.join('\n');
+  return sig.replace(/\s/g, '').length >= MIN_MOVED_CHARS ? sig : null;
+}
+
+/**
+ * Two attempts can add the very same lines a line or two apart (a new entry in
+ * a list, an early return before or after a blank line). Line by line those
+ * are two unrelated solo changes; to a reviewer they are one change the
+ * attempts agree on. Fold such a region into the one with more support.
+ * @returns {Region[]} the regions that were folded into another one
+ */
+function absorbMoved(regions, key, n) {
+  const bySig = new Map();
+  for (const r of regions) {
+    for (const v of r.variants) {
+      const sig = insertedSignature(r, v, key);
+      if (!sig) continue;
+      const list = bySig.get(sig);
+      if (list) list.push({ r, v });
+      else bySig.set(sig, [{ r, v }]);
+    }
+  }
+  const absorbed = [];
+  for (const list of bySig.values()) {
+    if (list.length < 2) continue;
+    const host = [...list].sort((p, q) => q.v.attempts.length - p.v.attempts.length)[0];
+    if (absorbed.includes(host.r)) continue;
+    let changed = false;
+    for (const other of list) {
+      if (other.r === host.r || other.r.variants.length !== 1 || absorbed.includes(other.r)) continue;
+      if (other.v.elsewhere) continue;
+      if (!other.v.attempts.every((i) => host.r.untouched.includes(i))) continue;
+      (host.v.elsewhere ||= []).push({ attempts: other.v.attempts, line: other.r.start + 1 });
+      host.r.untouched = host.r.untouched.filter((i) => !other.v.attempts.includes(i));
+      absorbed.push(other.r);
+      changed = true;
+    }
+    if (changed) rank(host.r, n);
+  }
+  return absorbed;
 }
 
 /**
@@ -140,12 +231,12 @@ export function analyzeLines(base, versions, key = (s) => s) {
  * @param {Entry} entry
  * @param {(s: string) => string} key
  */
-export function analyzeEntry(entry, key = (s) => s) {
+export function analyzeEntry(entry, key = (s) => s, opts = {}) {
   const { path, base, sides } = entry;
   const n = sides.length;
   const stats = sides.map((s) => (s ? { status: s.status, adds: 0, dels: 0 } : null));
   const notes = [];
-  const file = { path, isNew: !base, stats, regions: [], notes };
+  const file = { path, isNew: !base, stats, regions: [], absorbed: [], notes };
 
   sides.forEach((s, i) => {
     if (s?.renamedTo) notes.push({ attempt: i, text: `renamed to ${s.renamedTo}` });
@@ -166,7 +257,7 @@ export function analyzeEntry(entry, key = (s) => s) {
       if (s.status === 'D') return [];
       return s.sha === base.sha ? null : s.lines;
     });
-    const { regions, edits } = analyzeLines(base.lines, versions, key);
+    const { regions, absorbed, edits } = analyzeLines(base.lines, versions, key, opts);
     edits.forEach((list, i) => {
       for (const e of list) {
         stats[i].adds += e.ins.length;
@@ -179,6 +270,7 @@ export function analyzeEntry(entry, key = (s) => s) {
       }
     }
     file.regions = regions;
+    file.absorbed = absorbed;
     return file;
   }
 
@@ -211,7 +303,8 @@ export function analyzeEntry(entry, key = (s) => s) {
   let skeleton = sides[who[0]].lines;
   for (const i of who.slice(1)) skeleton = commonLines(skeleton, sides[i].lines, key);
   const versions = sides.map((s) => (s ? s.lines : null));
-  const { regions } = analyzeLines(skeleton, versions, key);
+  const { regions, absorbed } = analyzeLines(skeleton, versions, key, opts);
+  file.absorbed = absorbed;
   if (skeleton.length) {
     file.regions.push({
       kind: classify([who.length], n),

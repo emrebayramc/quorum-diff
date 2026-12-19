@@ -161,7 +161,7 @@ function decode(buf, mode) {
  * @param {{ commit: string }} base
  * @param {Attempt[]} attempts
  */
-export function collect(cwd, base, attempts, { pathspecs = [], key } = {}) {
+export function collect(cwd, base, attempts, { pathspecs = [], key, strict = false } = {}) {
   const n = attempts.length;
   /** @type {Map<string, import('./analyze.js').Entry>} */
   const entries = new Map();
@@ -201,7 +201,7 @@ export function collect(cwd, base, attempts, { pathspecs = [], key } = {}) {
       s.lines = decode(blobs.get(s.sha), s.mode);
       if (!s.lines) s.opaque = true;
     }
-    const file = analyzeEntry(e, key);
+    const file = analyzeEntry(e, key, { strict });
     file.entry = e; // kept for --consensus-branch; stripped from JSON output
     files.push(file);
   }

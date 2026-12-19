@@ -28,13 +28,13 @@ $ quorum-diff --worktrees --run 'node --test'
 quorum-diff  3 attempts against fork point 5a5b29a
 
      attempt   files  lines   check                agrees  vs majority  solo
-  A  claude    4      +41 -6  pass 215ms           63%     0            0
-  B  codex     2      +28 -8  fail (exit 1) 147ms  45%     2            2
-  C  gemini *  5      +44 -6  pass 215ms           50%     1            1
+  A  claude    4      +41 -6  pass 215ms           47%     0            0
+  B  codex     2      +28 -8  fail (exit 1) 147ms  30%     2            2
+  C  gemini *  5      +44 -6  pass 215ms           40%     1            1
   * includes uncommitted work
 
   Suggested starting point: A claude — passes the check, closest to the other
-  attempts (63% agreement), never goes against the majority
+  attempts (47% agreement), never goes against the majority
 
   9 changed regions: 1 contested · 3 solo · 3 majority · 2 unanimous
 
@@ -135,6 +135,7 @@ The base defaults to the fork point the attempts share (`git merge-base --octopu
 | `--all` | print unanimous regions in full |
 | `--max-lines <n>` | lines shown per version (default 30, `0` for no limit) |
 | `-w, --ignore-whitespace` | ignore whitespace when comparing lines |
+| `--strict` | compare exactly: don't group versions that differ only in blank lines or in where the same lines were inserted |
 | `--consensus-branch <name>` | create a branch that holds only the agreed changes |
 | `--threshold <level>` | `majority` (default) or `unanimous`, for the consensus branch |
 | `--force` | let `--consensus-branch` replace an existing branch |
@@ -190,20 +191,36 @@ quorum-diff 'attempt/*' --exit-code --only contested || echo "needs a human"
 3. Edits from all attempts that overlap or touch in the base file are clustered into one **region**, the same way a merge decides what conflicts.
 4. For each region, every attempt's resulting text is compared. Attempts that end up with identical text form a group, and the group sizes give the kind. Two attempts that reach the same text through differently shaped edits still count as agreeing.
 5. Files that several attempts created with different content have no base to align on, so the lines they all share are used as a stand-in base and the differences are aligned against that.
+6. Two kinds of difference are not treated as disagreement, because a reviewer wouldn't either (`--strict` turns both off):
+   - versions that differ only in blank lines are one version;
+   - the same lines inserted at different places in a file (a new entry two lines further down a list, an early return before or after a blank line) are one change. The report says who placed it where. Very short lines such as `}` are never matched this way.
 
 When a version is mostly the same as the most supported one, it is shown as a diff against that version instead of against the base, so the actual disagreement stands out.
 
-**Agreement** between two attempts is the share of regions (weighted by size) where both made the same change, out of the regions either of them touched. The **suggested starting point** is the attempt the others agree with most, among those that pass `--run` if you gave one.
+**Agreement** between two attempts is the share of regions where both made the same change, out of the regions either of them touched. Every region counts the same, so one long free-form addition (each attempt's own new test, say) doesn't drown out everything else. The **suggested starting point** is the attempt the others agree with most, among those that pass `--run` if you gave one.
 
 ## What it does not do
 
 - **It compares text, not meaning.** Two attempts that do the same thing with different variable names are contested. That's usually still worth a look, but it is not a semantic judgment.
+- **Nearby is not the same.** If one attempt adds its README row one line above where the others add theirs, with different wording, that shows as a solo change next to a contested one, not as a single three-way disagreement.
 - **Agreement is not correctness.** Agents can share a mistake, and the lone dissenter can be the one that read the spec. The suggestion is a heuristic for where to start reading.
 - Attempts must be branches or worktrees of one repository. Separate clones are not supported.
 - Binary files, symlinks, submodules and files over 1 MB are compared as a whole.
 - A difference only in the final newline of a file is not reported.
 - A check started with `--run` for a branch that is not checked out anywhere runs in a temporary checkout, which has no installed dependencies. Pass worktree folders to run checks in place.
 - Not tested on Windows.
+
+## Field test
+
+The first real run used three agent CLIs on their default models (Claude Code, Codex and Antigravity's `agy`), each given the same task on this repository in its own worktree: add a `--stat` flag. All three finished without committing and all three passed the test suite, so `--run` could not separate them. The report came back as:
+
+```
+10 changed regions: 3 contested · 2 solo · 5 unanimous
+```
+
+The five unanimous regions were the implementation: all three wrote the same early return in both renderers and the same option declaration. The contested and solo regions were the help text, the README row, and three differently written tests, which is where the attempts actually differ.
+
+That run is also why blank-line and placement differences are folded by default. Before that change the same three attempts scored 5% agreement, because two of them put the identical line one position apart.
 
 ## Development
 

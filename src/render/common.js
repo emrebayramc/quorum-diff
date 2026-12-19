@@ -1,7 +1,7 @@
 // Helpers shared by the renderers.
 
 import { diffRows } from '../diff.js';
-import { KINDS } from '../analyze.js';
+import { KINDS, supporters } from '../analyze.js';
 
 export const KIND_LABEL = {
   contested: 'contested',
@@ -43,7 +43,7 @@ export function where(file, region) {
 /** One-line description of who did what in a region. */
 export function sides(model, region) {
   const n = model.attempts.length;
-  const parts = region.variants.map((v) => ids(model, v.attempts));
+  const parts = region.variants.map((v) => ids(model, supporters(v)));
   let s = parts.join(' vs ');
   if (region.untouched.length && region.untouched.length < n) {
     s += `  (untouched: ${ids(model, region.untouched)})`;
@@ -69,6 +69,14 @@ export function variantView(region, variant, index, key) {
     return { rows: variant.lines.map((s) => ({ t: '+', s })), against: null };
   }
   return { rows: diffRows(region.base, variant.lines, key), against: null };
+}
+
+/** Remarks about how a version's supporters differ among themselves. */
+export function variantTags(model, variant) {
+  const tags = [];
+  for (const e of variant.elsewhere || []) tags.push(`${ids(model, e.attempts)} added the same lines at line ${e.line}`);
+  if (variant.cosmetic) tags.push('blank lines differ');
+  return tags;
 }
 
 export function variantNote(variant) {

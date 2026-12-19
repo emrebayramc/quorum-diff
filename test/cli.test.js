@@ -215,6 +215,37 @@ test('renames, deletions and binary files', async (t) => {
   assert.equal(sh(dir, 'rev-parse', 'agreed:logo.bin'), sh(dir, 'rev-parse', 'y:logo.bin'));
 });
 
+test('same lines at different places: one change by default, separate with --strict', async (t) => {
+  const { dir } = repo(t);
+  const line = "  stat: { type: 'boolean' },";
+  const at = (i) => [...BASE.slice(0, i), line, ...BASE.slice(i)];
+  branch(dir, 'x', { 'a.txt': at(2) });
+  branch(dir, 'y', { 'a.txt': at(2) });
+  branch(dir, 'z', { 'a.txt': at(5) });
+  const j = JSON.parse((await run(dir, 'x', 'y', 'z', '--format', 'json')).out);
+  assert.deepEqual(j.totals, { contested: 0, solo: 0, minority: 0, majority: 0, unanimous: 1 });
+  assert.deepEqual(j.files[0].regions[0].variants[0].elsewhere, [{ attempts: ['C'], line: 6 }]);
+  assert.equal(j.agreement[0][2], 1);
+  const text = await run(dir, 'x', 'y', 'z', '--all');
+  assert.ok(text.out.includes('C added the same lines at line 6'));
+
+  const strict = JSON.parse((await run(dir, 'x', 'y', 'z', '--format', 'json', '--strict')).out);
+  assert.deepEqual(strict.totals, { contested: 0, solo: 1, minority: 0, majority: 1, unanimous: 0 });
+
+  // The consensus places the lines once, where most attempts put them.
+  assert.equal((await run(dir, 'x', 'y', 'z', '--consensus-branch', 'agreed')).code, 0);
+  assert.equal(sh(dir, 'rev-parse', 'agreed^{tree}'), sh(dir, 'rev-parse', 'x^{tree}'));
+});
+
+test('an empty file added by the majority is part of the consensus', async (t) => {
+  const { dir } = repo(t);
+  branch(dir, 'x', { 'empty.txt': '' });
+  branch(dir, 'y', { 'empty.txt': '' });
+  branch(dir, 'z', { 'empty.txt': ['not empty'] });
+  assert.equal((await run(dir, 'x', 'y', 'z', '--consensus-branch', 'agreed')).code, 0);
+  assert.equal(sh(dir, 'rev-parse', 'agreed^{tree}'), sh(dir, 'rev-parse', 'x^{tree}'));
+});
+
 test('-w ignores whitespace-only differences', async (t) => {
   const { dir } = repo(t);
   branch(dir, 'x', { 'a.txt': edit({ two: 'x = 1' }) });

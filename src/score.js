@@ -1,14 +1,6 @@
 // Turn analyzed regions into numbers people can act on.
 
-import { KINDS } from './analyze.js';
-
-/** How much a region counts: the larger of what was there and what replaced it. */
-export function weight(region) {
-  if (!region.base) return 1;
-  let w = region.base.length;
-  for (const v of region.variants) if (v.lines && v.lines.length > w) w = v.lines.length;
-  return Math.max(1, w);
-}
+import { KINDS, supporters } from './analyze.js';
 
 /**
  * @param {{ regions: import('./analyze.js').Region[], stats: any[] }[]} files
@@ -40,9 +32,8 @@ export function score(files, n) {
     });
     for (const r of f.regions) {
       totals[r.kind]++;
-      const w = weight(r);
       const group = new Array(n).fill(-1);
-      r.variants.forEach((v, g) => v.attempts.forEach((i) => (group[i] = g)));
+      r.variants.forEach((v, g) => supporters(v).forEach((i) => (group[i] = g)));
       const settled = r.kind === 'unanimous' || r.kind === 'majority';
       for (let i = 0; i < n; i++) {
         const a = attempts[i];
@@ -56,8 +47,10 @@ export function score(files, n) {
         }
         for (let j = i + 1; j < n; j++) {
           if (group[i] < 0 && group[j] < 0) continue;
-          den[i][j] += w;
-          if (group[i] === group[j]) num[i][j] += w;
+          // Every region counts the same. Weighting by size lets one long
+          // free-form addition (a new test, say) drown out everything else.
+          den[i][j]++;
+          if (group[i] === group[j]) num[i][j]++;
         }
       }
     }

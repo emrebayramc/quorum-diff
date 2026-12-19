@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { git, gitTry } from './git.js';
+import { supporters } from './analyze.js';
 
 const enough = (k, n, threshold) => (threshold === 'unanimous' ? k === n : k * 2 > n);
 
@@ -47,7 +48,7 @@ export function consensusForFile(file, n, threshold) {
   const first = file.regions[0];
   if (first && first.opaque) {
     const top = first.variants[0];
-    if (!enough(top.attempts.length, n, threshold)) return removeOld ? keepBase(base, target, removeOld) : null;
+    if (!enough(supporters(top).length, n, threshold)) return removeOld ? keepBase(base, target, removeOld) : null;
     if (top.deleted) return { path: file.path, remove: true };
     return { path: target, removeOld, mode: modeOf(top.attempts), sha: sides[top.attempts[0]].sha };
   }
@@ -56,7 +57,7 @@ export function consensusForFile(file, n, threshold) {
 
   const start = base ? base.lines : file.skeleton || [];
   const accepted = file.regions.filter(
-    (r) => !r.skeleton && enough(r.variants[0].attempts.length, n, threshold),
+    (r) => !r.skeleton && enough(supporters(r.variants[0]).length, n, threshold),
   );
   // A new file whose content is identical across its authors is one region.
   if (!base && !file.skeleton) {
@@ -73,8 +74,12 @@ export function consensusForFile(file, n, threshold) {
     pos = r.end;
   }
   for (; pos < start.length; pos++) lines.push(start[pos]);
-  // A new file the attempts share nothing of is not agreed content.
-  if (!base && !lines.length) return null;
+  // A new file the attempts share nothing of is not agreed content, unless
+  // enough of them really did add it empty.
+  if (!base && !lines.length) {
+    const empty = present.filter((i) => sides[i].lines.length === 0);
+    if (!enough(empty.length, n, threshold)) return null;
+  }
   return { path: target, removeOld, mode: base ? base.mode : modeOf(present), lines };
 }
 
