@@ -100,6 +100,35 @@ test('text and markdown reports mention every kind and attempt', async (t) => {
   assert.ok(md.out.includes('```diff'));
 });
 
+test('--stat keeps the text and Markdown summaries and omits region details', async (t) => {
+  const { dir } = repo(t);
+  threeAttempts(dir);
+  for (const [format, heading] of [['text', 'CONTESTED (1)'], ['md', '## Contested (1)']]) {
+    const args = ['try/*', '--format', format, '--all'];
+    const full = await run(dir, ...args);
+    const stat = await run(dir, ...args, '--stat');
+    assert.equal(stat.code, 0);
+    const start = full.out.indexOf(heading);
+    assert.ok(start > 0);
+    assert.equal(stat.out, full.out.slice(0, start));
+  }
+  assert.equal((await run(dir, 'try/*', '--stat', '--exit-code')).code, 1);
+});
+
+test('--stat leaves JSON and HTML reports unchanged', async (t) => {
+  const { dir, root } = repo(t);
+  threeAttempts(dir);
+  const file = path.join(root, 'r.html');
+  const args = ['try/*', '--format', 'json', '--html', file];
+  const full = await run(dir, ...args);
+  assert.equal(full.code, 0);
+  const html = fs.readFileSync(file, 'utf8');
+  const stat = await run(dir, ...args, '--stat');
+  assert.equal(stat.code, 0);
+  assert.equal(stat.out, full.out);
+  assert.equal(fs.readFileSync(file, 'utf8'), html);
+});
+
 test('html report is written and escapes content', async (t) => {
   const { dir, root } = repo(t);
   branch(dir, 'x', { 'a.txt': edit({ two: '<script>alert(1)</script>' }) });

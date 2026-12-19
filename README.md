@@ -130,6 +130,7 @@ The base defaults to the fork point the attempts share (`git merge-base --octopu
 | `--parallel` | run the checks at the same time |
 | `--timeout <seconds>` | per-attempt limit for `--run` (default 600) |
 | `-f, --format <fmt>` | `text` (default), `md` or `json` |
+| `--stat` | print only the summary and the files table, without the regions (`text` and `md`) |
 | `--html <file>` | also write a self-contained HTML report with the versions side by side |
 | `--only <kinds>` | show only these kinds, e.g. `--only contested,solo` |
 | `--all` | print unanimous regions in full |

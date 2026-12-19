@@ -34,6 +34,8 @@ Options
       --parallel             run the checks at the same time
       --timeout <seconds>    per-attempt limit for --run (default 600)
   -f, --format <fmt>         text (default), md or json
+      --stat                 print only the summary and the files table, without
+                             the regions (text and md)
       --html <file>          also write a self-contained HTML report
       --only <kinds>         comma list: ${KINDS.join(', ')}
       --all                  print unanimous regions in full
@@ -83,6 +85,7 @@ function parse(argv) {
       parallel: { type: 'boolean' },
       timeout: { type: 'string' },
       format: { type: 'string', short: 'f' },
+      stat: { type: 'boolean' },
       html: { type: 'string' },
       only: { type: 'string' },
       all: { type: 'boolean' },
@@ -229,7 +232,7 @@ export async function main(argv, io = {}) {
       stderr.write('note: some checks ran in a temporary checkout without installed dependencies; pass worktree folders to run in place\n');
     }
 
-    const view = { only, all: values.all, key: model.key, maxLines: number(values['max-lines'], '--max-lines', undefined) };
+    const view = { only, all: values.all, stat: values.stat, key: model.key, maxLines: number(values['max-lines'], '--max-lines', undefined) };
     if (format === 'json') stdout.write(JSON.stringify(toJSON(model), null, 2) + '\n');
     else if (format === 'md') stdout.write(renderMarkdown(model, view) + '\n');
     else {

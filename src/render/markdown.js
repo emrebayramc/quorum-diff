@@ -64,6 +64,8 @@ export function renderMarkdown(model, opts = {}) {
   }
   out.push('');
 
+  if (opts.stat) return out.join('\n');
+
   for (const kind of ORDER) {
     if (opts.only && !opts.only.has(kind)) continue;
     const items = [];

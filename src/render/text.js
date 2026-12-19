@@ -42,7 +42,7 @@ function table(rows, gap = 2) {
 
 /**
  * @param {any} model
- * @param {{ color?: boolean, only?: Set<string> | null, all?: boolean, maxLines?: number, key?: (s: string) => string }} opts
+ * @param {{ color?: boolean, only?: Set<string> | null, all?: boolean, stat?: boolean, maxLines?: number, key?: (s: string) => string }} opts
  */
 export function renderText(model, opts = {}) {
   const c = palette(Boolean(opts.color));
@@ -109,6 +109,8 @@ export function renderText(model, opts = {}) {
   }
   for (const line of table(frows)) out.push('  ' + line);
   out.push('');
+
+  if (opts.stat) return out.join('\n');
 
   for (const kind of ORDER) {
     if (opts.only && !opts.only.has(kind)) continue;
